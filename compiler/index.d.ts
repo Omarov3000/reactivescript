@@ -15,3 +15,9 @@ export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-was
  * hydratable), checked under 08 CN-3d.
  */
 export declare function app(entry: string, target?: string | undefined | null, moduleName?: string | undefined | null, spa?: boolean | undefined | null): string
+
+/** The editor projection and diagnostics for `file`, with its in-memory `content` overlaid on disk. */
+export declare function analyze(file: string, content: string, prelude: string): string
+
+/** The TypeScript declarations used by the editor projection. */
+export declare function projectionPrelude(): string

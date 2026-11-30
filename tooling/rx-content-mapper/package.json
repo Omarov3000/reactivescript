@@ -1,0 +1,18 @@
+{
+  "name": "@reactivescript/rx-content-mapper",
+  "version": "0.3.1",
+  "license": "MIT",
+  "description": "TypeScript 7.1 content mapper for ReactiveScript",
+  "files": ["mapper.mjs"],
+  "scripts": {
+    "check": "node test.mjs"
+  },
+  "dependencies": {
+    "@reactivescript/compiler": "0.3.1"
+  },
+  "typescript": {
+    "contentMapper": {
+      "exec": ["node", "./mapper.mjs"]
+    }
+  }
+}

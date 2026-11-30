@@ -836,3 +836,5 @@ function __napiStampBindingTarget(exportsObject, target) {
 module.exports.__napiBindingTarget = __napiStampBindingTarget(nativeBinding, __napiLoadedBindingTarget)
 module.exports = nativeBinding
 module.exports.app = nativeBinding.app
+module.exports.analyze = nativeBinding.analyze
+module.exports.projectionPrelude = nativeBinding.projectionPrelude
