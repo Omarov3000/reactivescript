@@ -24,3 +24,35 @@ pub fn analyze(file: String, content: String, prelude: String) -> String {
 pub fn projection_prelude() -> String {
     crate::project::PRELUDE.to_string()
 }
+
+#[napi]
+pub struct CompilerSession {
+    inner: crate::session::Session,
+}
+
+#[napi]
+impl CompilerSession {
+    #[napi]
+    pub fn build(&mut self) -> String {
+        self.inner.build().to_string()
+    }
+
+    #[napi]
+    pub fn update(&mut self, path: String, text: String) -> String {
+        self.inner.update(&path, text).to_string()
+    }
+
+    #[napi]
+    pub fn stats(&self) -> crate::session::SessionStats {
+        self.inner.stats()
+    }
+}
+
+#[napi]
+pub fn create_session(entry: String, target: Option<String>, module_name: Option<String>, spa: Option<bool>) -> CompilerSession {
+    let target = crate::app::target(target.as_deref().unwrap_or("dom"));
+    let inner = crate::session::Session::new(
+        &entry, target, module_name.unwrap_or_else(|| "@solidjs/web".into()), spa.unwrap_or(false),
+    );
+    CompilerSession { inner }
+}

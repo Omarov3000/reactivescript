@@ -21,3 +21,20 @@ export declare function analyze(file: string, content: string, prelude: string):
 
 /** The TypeScript declarations used by the editor projection. */
 export declare function projectionPrelude(): string
+
+/** Start an app compiler with the same arguments as app(). An entry-relative path is accepted by update(). */
+export declare function createSession(entry: string, target?: string | undefined | null, moduleName?: string | undefined | null, spa?: boolean | undefined | null): CompilerSession
+export declare class CompilerSession {
+  /** JSON text in app()'s format. */
+  build(): string
+  /** JSON text containing changed modules, the current stylesheet, and removed module paths. */
+  update(path: string, text: string): string
+  /** Queries actually run in the last build or update. */
+  stats(): SessionStats
+}
+export interface SessionStats {
+  parsed: number
+  checked: number
+  usage: number
+  emitted: number
+}

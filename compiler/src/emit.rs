@@ -13,6 +13,7 @@ use crate::parse::{JsDecl, Part, Shape as FShape};
 use crate::signature::ExportSig;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -93,14 +94,53 @@ fn reactive() -> Ctx {
 }
 
 // ---------------------------------------------------------------- usage analysis (the oracle's walkers, at compile time)
-#[derive(Default)]
-struct Usage {
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct Usage {
     optimistic: HashSet<String>,
     paths: HashSet<String>,
     prev_of: HashSet<String>,
     /// plain writes (not guesses): a question source that is guessed by path and written plainly lowers to a layer over a writable truth
     plain: HashSet<String>,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum UsageKind {
+    Optimistic,
+    Path,
+    Prev,
+    Plain,
+}
+
+impl Usage {
+    pub(crate) fn of(program: &Program) -> Self {
+        usage(&[program], &[])
+    }
+    pub(crate) fn extend(&mut self, other: &Self) {
+        self.optimistic.extend(other.optimistic.iter().cloned());
+        self.paths.extend(other.paths.iter().cloned());
+        self.prev_of.extend(other.prev_of.iter().cloned());
+        self.plain.extend(other.plain.iter().cloned());
+    }
+    fn has(&self, kind: UsageKind, name: &str) -> bool {
+        match kind {
+            UsageKind::Optimistic => &self.optimistic,
+            UsageKind::Path => &self.paths,
+            UsageKind::Prev => &self.prev_of,
+            UsageKind::Plain => &self.plain,
+        }.contains(name)
+    }
+}
+
+/// The monolith looks up usages by bare spelling across the program, even across unrelated modules.
+/// Record the lookups themselves so a changed usage only invalidates the modules that read it.
+#[derive(Default)]
+pub(crate) struct UsageReads(HashMap<(UsageKind, String), bool>);
+
+impl UsageReads {
+    pub(crate) fn matches(&self, usage: &Usage) -> bool {
+        self.0.iter().all(|((kind, name), value)| usage.has(*kind, name) == *value)
+    }
+}
+
 fn usage(programs: &[&Program], extra: &[Vec<Stmt>]) -> Usage {
     let mut u = Usage::default();
     fn walk(x: &Value, self_name: Option<&str>, u: &mut Usage) {
@@ -200,7 +240,8 @@ pub fn compile_modules(set: &ModuleSet, extra: &[Vec<Stmt>]) -> R<Compiled> {
 /// `by_source`, as a bundler resolves them, rather than as the sibling `.mjs` files `compile_modules` names.
 pub fn compile_linked(set: &ModuleSet, extra: &[Vec<Stmt>], by_source: bool) -> R<Compiled> {
     let programs: Vec<&Program> = set.order.iter().map(|p| &set.programs[p]).collect();
-    let mut g = Gen::new(usage(&programs, extra), set);
+    let usage = usage(&programs, extra);
+    let mut g = Gen::new(&usage, set);
     g.by_source = by_source;
     let mut files = IndexMap::new();
     let mut paths = IndexMap::new();
@@ -208,39 +249,7 @@ pub fn compile_linked(set: &ModuleSet, extra: &[Vec<Stmt>], by_source: bool) -> 
     for path in &set.order {
         let p = &set.programs[path];
         let css0 = g.css.len();
-        g.begin_module(path, &p.decls);
-        let mut deps: Vec<&str> = vec![];
-        for d in &p.decls {
-            if let Decl::Import { resolved: Some(r), .. } = d {
-                if !deps.contains(&r.as_str()) {
-                    deps.push(r);
-                }
-            }
-        }
-        let mut body: Vec<S> = deps.iter().map(|d| S::ImportDefault(g.dep_var(d), if by_source { relative(path, d) } else { format!("./{}", g.out(d)) })).collect();
-        if *path == set.entry {
-            let root = g.new_env(None);
-            let inner = g.block(&p.decls, &p.view, root, None, true)?;
-            body.append(&mut g.top);
-            body.push(S::ExportDefault(Func {
-                name: Some("main".into()),
-                params: vec![P::Id("__rt".into())],
-                directives: vec![],
-                body: vec![konst("__B", dot(id("__rt"), "B")), S::Return(Some(arrow_block(vec![], inner, false)))],
-                is_async: false,
-                generator: false,
-            }));
-        } else {
-            let exported: Vec<&str> = p.decls.iter().filter(|d| d.exported() && !matches!(d, Decl::TypeDecl { .. })).filter_map(|d| d.name()).collect();
-            let is_comp = |n: &str| p.decls.iter().any(|d| matches!(d, Decl::Component { name, .. } if name == n));
-            let tail = E::Obj(exported.iter().map(|n| Prop::Kv(Key::Str(n.to_string()), id(if is_comp(n) { cm(n) } else { mg(n) }))).collect());
-            let root = g.new_env(None);
-            let mut inner = g.block(&p.decls, &[], root, Some(tail), false)?;
-            body.append(&mut g.top);
-            let mut fbody = vec![konst("__B", dot(id("__rt"), "B"))];
-            fbody.append(&mut inner);
-            body.push(S::ExportDefault(Func { name: Some("module".into()), params: vec![P::Id("__rt".into())], directives: vec![], body: fbody, is_async: false, generator: false }));
-        }
+        let body = g.module(path, p)?;
         module_css.insert(g.out(path), g.css[css0..].join("\n"));
         files.insert(g.out(path), body);
         paths.insert(g.out(path), path.clone());
@@ -248,8 +257,94 @@ pub fn compile_linked(set: &ModuleSet, extra: &[Vec<Stmt>], by_source: bool) -> 
     Ok(Compiled { files, paths, entry: g.out(&set.entry), css: g.css.join("\n"), module_css })
 }
 
+/// Names allocated in dependency order by the whole-program emitter.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Counters {
+    server: usize,
+    await_: usize,
+}
+
+impl Counters {
+    pub(crate) fn delta(self, start: Self) -> Self {
+        Self { server: self.server - start.server, await_: self.await_ - start.await_ }
+    }
+    pub(crate) fn advance(&mut self, delta: Self) {
+        self.server += delta.server;
+        self.await_ += delta.await_;
+    }
+    pub(crate) fn same_used_offsets(self, previous: Self, delta: Self) -> bool {
+        (delta.server == 0 || self.server == previous.server)
+            && (delta.await_ == 0 || self.await_ == previous.await_)
+    }
+}
+
+/// The part of an imported declaration read by the emitter (the checker uses MO-9 signatures).
+#[derive(PartialEq)]
+pub(crate) struct ImportBinding {
+    is_type: bool,
+    kind: Kind,
+    params: Option<Vec<(String, bool)>>,
+}
+
+pub(crate) fn import_binding(set: &ModuleSet, path: &str, name: &str) -> ImportBinding {
+    let mut result = ImportBinding { is_type: false, kind: Kind::Val, params: None };
+    let sig = set.signatures.get(path).and_then(|s| s.exports.get(name));
+    result.is_type = matches!(sig, Some(ExportSig::Type));
+    if let Some(program) = set.programs.get(path) {
+        let mut named = program.decls.iter().filter(|d| d.name() == Some(name));
+        let first = named.next();
+        result.is_type |= first.into_iter().chain(named).any(|d| matches!(d, Decl::TypeDecl { .. }));
+        match first {
+            Some(Decl::Fn { params, decls, .. }) => {
+                result.kind = if params.iter().any(|p| p.r#ref) || !decls.is_empty() { Kind::Ifn } else { Kind::Fn };
+                result.params = Some(params.iter().map(|p| (p.name.clone(), p.r#ref)).collect());
+            }
+            Some(Decl::Component { .. }) => result.kind = Kind::Comp,
+            Some(Decl::Action { .. }) => result.kind = Kind::Act,
+            Some(Decl::Source { .. } | Decl::Eq { .. }) => result.kind = Kind::Acc,
+            _ => {}
+        }
+    } else {
+        match sig {
+            Some(ExportSig::Fn { params, instantiating, .. }) => {
+                result.kind = if *instantiating || params.iter().any(|p| p.r#ref) { Kind::Ifn } else { Kind::Fn };
+                result.params = Some(params.iter().map(|p| (p.name.clone(), p.r#ref)).collect());
+            }
+            Some(ExportSig::Comp { .. }) => result.kind = Kind::Comp,
+            Some(ExportSig::Action) => result.kind = Kind::Act,
+            Some(ExportSig::Source { .. } | ExportSig::Eq { .. }) => result.kind = Kind::Acc,
+            _ => {}
+        }
+    }
+    result
+}
+
+pub(crate) struct EmittedModule {
+    pub(crate) code: String,
+    pub(crate) map: Option<String>,
+    pub(crate) css: Vec<String>,
+    pub(crate) usage: UsageReads,
+    pub(crate) counters: Counters,
+}
+
+pub(crate) fn emit_module(
+    set: &ModuleSet, path: &str, usage: &Usage, start: Counters, target: Target, module_name: &str,
+) -> Result<EmittedModule, String> {
+    let mut g = Gen::new(usage, set);
+    g.by_source = true;
+    g.usage_reads = Some(RefCell::new(UsageReads::default()));
+    g.counters = start;
+    let body = g.module(path, &set.programs[path]).map_err(|e| format!("{}: not compiled: {}", set.entry, e.0))?;
+    let lowered = lower_view(&body, path, target, module_name, Some((path, &set.sources[path])))?;
+    Ok(EmittedModule {
+        code: lowered.code, map: lowered.map, css: g.css,
+        usage: g.usage_reads.unwrap().into_inner(), counters: g.counters.delta(start),
+    })
+}
+
 struct Gen<'p> {
-    u: Usage,
+    u: &'p Usage,
+    usage_reads: Option<RefCell<UsageReads>>,
     set: &'p ModuleSet,
     file: String,
     /// Modules imported by source path, for a bundler (`compile_linked`), not as sibling `.mjs` files.
@@ -261,14 +356,12 @@ struct Gen<'p> {
     /// a module-level server fn → its hoisted function
     server_names: IndexMap<String, String>,
     mod_decls: &'p [Decl],
-    sf_seq: usize,
+    counters: Counters,
     /// CSS-2: the scope class of the view being emitted
     style_hash: Option<String>,
     hoisted: HashMap<*const Expr, String>,
     hoisted_catch: HashMap<*const Expr, String>,
-    hoist_seq: usize,
     frames: Vec<Frame>,
-    style_ids: u32,
 }
 
 /// MO-10: the scenario prelude's `./prims`, a JS module of Solid primitives (`ref/compile/prims-solid.ts`).
@@ -283,9 +376,10 @@ impl<'p> Gen<'p> {
     fn js_import(&self, from: &str) -> bool {
         !from.starts_with('.') || (self.by_source && !from.ends_with("/api"))
     }
-    fn new(u: Usage, set: &'p ModuleSet) -> Self {
+    fn new(u: &'p Usage, set: &'p ModuleSet) -> Self {
         Gen {
             u,
+            usage_reads: None,
             set,
             file: "main.rx".into(),
             by_source: false,
@@ -294,14 +388,56 @@ impl<'p> Gen<'p> {
             top_fns: HashSet::new(),
             server_names: IndexMap::new(),
             mod_decls: &[],
-            sf_seq: 0,
+            counters: Counters::default(),
             style_hash: None,
             hoisted: HashMap::new(),
             hoisted_catch: HashMap::new(),
-            hoist_seq: 0,
             frames: vec![],
-            style_ids: 0,
         }
+    }
+    fn uses(&self, kind: UsageKind, name: &str) -> bool {
+        let has = self.u.has(kind, name);
+        if let Some(reads) = &self.usage_reads {
+            reads.borrow_mut().0.insert((kind, name.to_owned()), has);
+        }
+        has
+    }
+
+    fn module(&mut self, path: &str, p: &'p Program) -> R<Vec<S>> {
+        self.begin_module(path, &p.decls);
+        let mut deps: Vec<&str> = vec![];
+        for d in &p.decls {
+            if let Decl::Import { resolved: Some(r), .. } = d {
+                if !deps.contains(&r.as_str()) {
+                    deps.push(r);
+                }
+            }
+        }
+        let mut body: Vec<S> = deps.iter().map(|d| S::ImportDefault(self.dep_var(d), if self.by_source { relative(path, d) } else { format!("./{}", self.out(d)) })).collect();
+        if path == self.set.entry {
+            let root = self.new_env(None);
+            let inner = self.block(&p.decls, &p.view, root, None, true)?;
+            body.append(&mut self.top);
+            body.push(S::ExportDefault(Func {
+                name: Some("main".into()),
+                params: vec![P::Id("__rt".into())],
+                directives: vec![],
+                body: vec![konst("__B", dot(id("__rt"), "B")), S::Return(Some(arrow_block(vec![], inner, false)))],
+                is_async: false,
+                generator: false,
+            }));
+        } else {
+            let exported: Vec<&str> = p.decls.iter().filter(|d| d.exported() && !matches!(d, Decl::TypeDecl { .. })).filter_map(|d| d.name()).collect();
+            let is_comp = |n: &str| p.decls.iter().any(|d| matches!(d, Decl::Component { name, .. } if name == n));
+            let tail = E::Obj(exported.iter().map(|n| Prop::Kv(Key::Str(n.to_string()), id(if is_comp(n) { cm(n) } else { mg(n) }))).collect());
+            let root = self.new_env(None);
+            let mut inner = self.block(&p.decls, &[], root, Some(tail), false)?;
+            body.append(&mut self.top);
+            let mut fbody = vec![konst("__B", dot(id("__rt"), "B"))];
+            fbody.append(&mut inner);
+            body.push(S::ExportDefault(Func { name: Some("module".into()), params: vec![P::Id("__rt".into())], directives: vec![], body: fbody, is_async: false, generator: false }));
+        }
+        Ok(body)
     }
     // ---- environments
     fn new_env(&mut self, parent: Option<Env>) -> Env {
@@ -416,8 +552,8 @@ impl<'p> Gen<'p> {
         let f = match self.server_names.get(name) {
             Some(f) if !expression && !self.top_fns.contains(f) => f.clone(),
             _ => {
-                let f = format!("sf${name}${}", self.sf_seq);
-                self.sf_seq += 1;
+                let f = format!("sf${name}${}", self.counters.server);
+                self.counters.server += 1;
                 f
             }
         };
@@ -530,15 +666,15 @@ impl<'p> Gen<'p> {
             El(Element),
             Container(Vec<Item>),
         }
-        fn tree(g: &mut Gen, ms: &[Markup]) -> Vec<Item> {
+        fn tree(next_id: &mut u32, ms: &[Markup]) -> Vec<Item> {
             let mut out = vec![];
             for m in ms {
                 match &m.kind {
                     MarkupKind::Text(_) | MarkupKind::Style(_) | MarkupKind::Portal { .. } => {}
                     MarkupKind::Read(_) => out.push(Item::Container(vec![])),
-                    MarkupKind::El { tag, attrs, children } if tag.is_empty() => out.extend(tree(g, children)),
+                    MarkupKind::El { tag, attrs, children } if tag.is_empty() => out.extend(tree(next_id, children)),
                     MarkupKind::El { tag, attrs, children } => {
-                        g.style_ids += 1;
+                        *next_id += 1;
                         let kind = if tag.as_bytes()[0].is_ascii_lowercase() { ElementKind::Native(tag.clone()) } else { ElementKind::Component };
                         let attributes = attrs
                             .iter()
@@ -552,17 +688,17 @@ impl<'p> Gen<'p> {
                                 },
                             })
                             .collect();
-                        let kids = flatten(tree(g, children));
-                        out.push(Item::El(Element { id: g.style_ids, kind, attributes, has_spread: attrs.iter().any(|a| a.name == "..."), children: kids }));
+                        let kids = flatten(tree(next_id, children));
+                        out.push(Item::El(Element { id: *next_id, kind, attributes, has_spread: attrs.iter().any(|a| a.name == "..."), children: kids }));
                     }
                     MarkupKind::Mif { t, f, .. } => {
-                        out.push(Item::Container(tree(g, t)));
-                        out.push(Item::Container(tree(g, f)));
+                        out.push(Item::Container(tree(next_id, t)));
+                        out.push(Item::Container(tree(next_id, f)));
                     }
-                    MarkupKind::Mfor { body, .. } => out.push(Item::Container(tree(g, body))),
+                    MarkupKind::Mfor { body, .. } => out.push(Item::Container(tree(next_id, body))),
                     MarkupKind::Loading { fallback, body, .. } | MarkupKind::Errored { fallback, body, .. } => {
-                        out.push(Item::Container(tree(g, fallback)));
-                        out.push(Item::Container(tree(g, body)));
+                        out.push(Item::Container(tree(next_id, fallback)));
+                        out.push(Item::Container(tree(next_id, body)));
                     }
                 }
             }
@@ -589,7 +725,8 @@ impl<'p> Gen<'p> {
                 }
             }
         }
-        let items = tree(self, view);
+        // Only one stylesheet's element projection sees these IDs.
+        let items = tree(&mut 0, view);
         let mut elements = vec![];
         roots(items, &mut elements);
         let filename = format!("{}.tsrx", self.tsrx_file());
@@ -615,12 +752,13 @@ impl<'p> Gen<'p> {
                 out.push(konst(iv.clone(), rtc("module", vec![key, id(self.dep_var(r))])));
             }
             for n in names {
-                let is_type = self.set.programs.get(r).is_some_and(|p| p.decls.iter().any(|x| matches!(x, Decl::TypeDecl { name, .. } if *name == n.name)))
-                    || self.set.signatures.get(r).and_then(|s| s.exports.get(&n.name)).is_some_and(|x| matches!(x, ExportSig::Type));
-                if is_type {
+                let import = import_binding(self.set, r, &n.name);
+                if import.is_type {
                     continue; // a type binds nothing
                 }
-                let ib = self.import_bind(r, &n.name, &n.alias);
+                let js = if import.kind == Kind::Comp { cm(&n.alias) } else { mg(&n.alias) };
+                let mut ib = bind(import.kind, js);
+                ib.f = import.params.map(|params| FnRef { params, decl: None });
                 let js = ib.js.clone();
                 self.set(env, &n.alias, ib);
                 out.push(konst(js, E::Index(Box::new(id(iv.clone())), Box::new(str(n.name.clone())), false)));
@@ -659,7 +797,7 @@ impl<'p> Gen<'p> {
                 Decl::Source { name, .. } => {
                     let mut b = bind(Kind::Src, mg(name));
                     b.w = Some(format!("w${name}"));
-                    b.prev = self.u.prev_of.contains(name).then(|| format!("p${name}"));
+                    b.prev = self.uses(UsageKind::Prev, name).then(|| format!("p${name}"));
                     self.set(env, name, b);
                 }
                 // SF-1d: a server fn, not an accessor
@@ -677,7 +815,7 @@ impl<'p> Gen<'p> {
                     if self.guessed_eq(name, e, *deferred) {
                         b.w = Some(format!("w${name}"));
                     }
-                    b.prev = self.u.prev_of.contains(name).then(|| format!("p${name}"));
+                    b.prev = self.uses(UsageKind::Prev, name).then(|| format!("p${name}"));
                     self.set(env, name, b);
                 }
                 _ => {}
@@ -869,39 +1007,6 @@ impl<'p> Gen<'p> {
         Ok(out)
     }
 
-    /// An imported name's binding, from the exporting module's declaration (MO-3: a source is read-only here, so an accessor).
-    fn import_bind(&self, path: &str, name: &str, alias: &str) -> Bind {
-        let js = mg(alias);
-        if !self.set.programs.contains_key(path) {
-            if let Some(sig) = self.set.signatures.get(path).and_then(|s| s.exports.get(name)) {
-                // MO-9: the kind is the signature's
-                return match sig {
-                    ExportSig::Fn { params, instantiating, .. } => {
-                        let mut b = bind(if *instantiating || params.iter().any(|p| p.r#ref) { Kind::Ifn } else { Kind::Fn }, js);
-                        b.f = Some(FnRef { params: params.iter().map(|p| (p.name.clone(), p.r#ref)).collect(), decl: None });
-                        b
-                    }
-                    ExportSig::Comp { .. } => bind(Kind::Comp, cm(alias)),
-                    ExportSig::Action => bind(Kind::Act, js),
-                    ExportSig::Source { .. } | ExportSig::Eq { .. } => bind(Kind::Acc, js),
-                    _ => val(js),
-                };
-            }
-        }
-        let Some(d) = self.set.programs.get(path).and_then(|p| p.decls.iter().find(|x| x.name() == Some(name))) else { return val(js) };
-        match d {
-            Decl::Fn { params, decls, .. } => {
-                let mut b = bind(if params.iter().any(|p| p.r#ref) || !decls.is_empty() { Kind::Ifn } else { Kind::Fn }, js);
-                b.f = Some(FnRef { params: params.iter().map(|p| (p.name.clone(), p.r#ref)).collect(), decl: Some(d as *const Decl) });
-                b
-            }
-            Decl::Component { .. } => bind(Kind::Comp, cm(alias)),
-            Decl::Action { .. } => bind(Kind::Act, js),
-            Decl::Source { .. } | Decl::Eq { .. } => bind(Kind::Acc, js),
-            _ => val(js),
-        }
-    }
-
     fn reg(&self, name: &str, b: &Bind, writer: bool) -> S {
         let mut kv = vec![("get", id(b.js.clone()))];
         if writer {
@@ -944,8 +1049,8 @@ impl<'p> Gen<'p> {
     fn hoist(&mut self, name: Option<&str>, e: &Expr, env: Env, tail: bool) -> R<Vec<S>> {
         let mut out = vec![];
         for h in non_tail_awaits(e, tail) {
-            let v = format!("a${}${}", name.unwrap_or(""), self.hoist_seq);
-            self.hoist_seq += 1;
+            let v = format!("a${}${}", name.unwrap_or(""), self.counters.await_);
+            self.counters.await_ += 1;
             let mut guards = vec![];
             for g in &h.guards {
                 let x = self.expr(g.e, env, &reactive())?;
@@ -980,8 +1085,8 @@ impl<'p> Gen<'p> {
         let mut out = vec![];
         for h in inner_catches(e) {
             let ExprKind::Catch { e: x, name: cn, classes, alt } = &h.node.k else { unreachable!() };
-            let v = format!("c${}${}", name, self.hoist_seq);
-            self.hoist_seq += 1;
+            let v = format!("c${}${}", name, self.counters.await_);
+            self.counters.await_ += 1;
             let mut guards = vec![];
             for g in &h.guards {
                 let x = self.expr(g.e, env, &reactive())?;
@@ -1026,7 +1131,7 @@ impl<'p> Gen<'p> {
             Decl::Source { name, init, question: false, .. } => {
                 let x = self.expr(init, env, &reactive())?;
                 let mut args = vec![str(name.clone()), rtc("untrack", vec![thunk(x)])];
-                if self.u.optimistic.contains(name) {
+                if self.uses(UsageKind::Optimistic, name) {
                     args.push(E::Bool(true)); // AC-3: a guess over a writable — an optimistic layer derived from it
                 }
                 let mut out = vec![S::Const(pair(), rtc("source", args)), self.reg(name, b, true)];
@@ -1035,7 +1140,7 @@ impl<'p> Gen<'p> {
             }
             Decl::Source { name, init, key, .. } => {
                 let lv = self.loading_value(init, env)?;
-                let mode = obj(vec![("optimistic", E::Bool(self.u.optimistic.contains(name))), ("structured", E::Bool(self.u.paths.contains(name))), ("record", E::Bool(matches!(init.k, ExprKind::Rec(_)))), ("plain", E::Bool(self.u.plain.contains(name)))]);
+                let mode = obj(vec![("optimistic", E::Bool(self.uses(UsageKind::Optimistic, name))), ("structured", E::Bool(self.uses(UsageKind::Path, name))), ("record", E::Bool(matches!(init.k, ExprKind::Rec(_)))), ("plain", E::Bool(self.uses(UsageKind::Plain, name)))]);
                 let x = self.expr(init, env, &Ctx { tail: true, self_: Some(name.clone()), ..Ctx::default() })?;
                 let mut args = vec![str(name.clone()), arrow(&["__prev"], x), lv, mode];
                 if let Some(k) = key {
@@ -1050,7 +1155,7 @@ impl<'p> Gen<'p> {
                 let lv = self.loading_value(e, env)?;
                 // ST-4a: a key applies at any depth (Solid's); a record result is the store's root, its keyed lists inside it
                 let record = matches!(e.k, ExprKind::Rec(_));
-                let mode = obj(vec![("optimistic", E::Bool(true)), ("structured", E::Bool(self.u.paths.contains(name) || key.is_some())), ("derived", E::Bool(true)), ("record", E::Bool(record))]);
+                let mode = obj(vec![("optimistic", E::Bool(true)), ("structured", E::Bool(key.is_some() || self.uses(UsageKind::Path, name))), ("derived", E::Bool(true)), ("record", E::Bool(record))]);
                 let x = self.expr(e, env, &Ctx { tail: true, self_: Some(name.clone()), ..Ctx::default() })?;
                 let mut args = vec![str(name.clone()), arrow(&["__prev"], x), lv, mode];
                 if let Some(k) = key {
@@ -1707,7 +1812,7 @@ impl<'p> Gen<'p> {
     /// A region's body as a child: its declarations, then its view (a function body, so it is owned where it is called).
     /// An equation a guess sits over (AC-3): not deferred, not a draft, not a wrapped server fn.
     fn guessed_eq(&self, name: &str, e: &Expr, deferred: bool) -> bool {
-        self.u.optimistic.contains(name) && !deferred && !matches!(&e.k, ExprKind::Draft { .. }) && unwrap_server(e).is_none()
+        !deferred && !matches!(&e.k, ExprKind::Draft { .. }) && unwrap_server(e).is_none() && self.uses(UsageKind::Optimistic, name)
     }
     fn region_fn(&mut self, decls: &[Decl], view: &[Markup], env: Env, param: Option<String>, narrow: Option<(String, Bind)>, bind_name: Option<String>) -> R<E> {
         let inner = self.new_env(Some(env));

@@ -18,6 +18,7 @@ pub mod oxc;
 pub mod parse;
 pub mod project;
 pub mod serve;
+pub mod session;
 pub mod signature;
 pub mod spans;
 #[cfg(all(target_arch = "wasm32", not(feature = "node")))]   // the language server's module (wasm32-unknown-unknown, its host reads files); the WASI Node-API build has std::fs

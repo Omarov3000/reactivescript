@@ -1,9 +1,10 @@
 //! A program compiled for a bundler (spec/11 CP-4b): every module of the program `entry` starts, through Solid's
 //! compiler for `target`, each importing its dependencies by `.rx` path, with the program's stylesheet. What `rxc app`
 //! prints and the Node-API build (`src/node.rs`) returns to `@reactivescript/compiler/vite`.
-use crate::check::check_modules;
+use crate::check::{check_modules, Diagnostic};
 use crate::emit::{compile_linked, lower_view, Target};
 use crate::modules::load_modules;
+use crate::parse::ParseError;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
@@ -32,18 +33,12 @@ pub fn app(entry: &str, target: Target, module_name: &str, spa: bool) -> Value {
         if read_disk(entry).is_none() {
             return Err(json!({ "error": format!("{entry}: no such file") }));
         }
-        let set = load_modules(entry, &read_disk).map_err(|e| {
-            // a parse error is a diagnostic like the checker's, with its code (PARSE, or the habit it names)
-            let file = e.2.clone().unwrap_or_else(|| entry.to_string());
-            let mut d = crate::serve::parse_error_in(&file, &e, read_disk(&file).as_deref());
-            d["msg"] = json!(crate::serve::parse_message(&e));
-            json!({ "diagnostics": [d] })
-        })?;
+        let set = load_modules(entry, &read_disk).map_err(|e| parse_diagnostics(entry, &e, &read_disk))?;
         let checked = check_modules(&set, spa);
         if !checked.diags.is_empty() {
-            return Err(json!({ "diagnostics": checked.diags.iter().map(|d| { let mut j = d.to_json(); if j["file"].is_null() { j["file"] = json!(set.entry); } j }).collect::<Vec<_>>() }));
+            return Err(diagnostics(entry, &checked.diags));
         }
-        let out = compile_linked(&set, &[], true).map_err(|e| json!({ "error": format!("{entry}: not compiled: {}", e.0) }))?;
+        let out = compile_linked(&set, &[], true).map_err(|e| compile_error(entry, &e.0))?;
         let mut modules = Map::new();
         for (name, module) in &out.files {
             let path = &out.paths[name];
@@ -54,4 +49,26 @@ pub fn app(entry: &str, target: Target, module_name: &str, spa: bool) -> Value {
         Ok(json!({ "entry": set.entry, "css": out.css, "modules": modules }))
     })()
     .unwrap_or_else(|e| e)
+}
+
+pub(crate) fn compile_error(entry: &str, error: &str) -> Value {
+    json!({ "error": format!("{entry}: not compiled: {error}") })
+}
+
+pub(crate) fn parse_diagnostics(entry: &str, e: &ParseError, read: &dyn Fn(&str) -> Option<String>) -> Value {
+    let file = e.2.as_deref().unwrap_or(entry);
+    let mut d = crate::serve::parse_error_in(file, e, read(file).as_deref());
+    d["msg"] = json!(crate::serve::parse_message(e));
+    json!({ "diagnostics": [d] })
+}
+
+pub(crate) fn diagnostics(entry: &str, diags: &[Diagnostic]) -> Value {
+    let diags: Vec<_> = diags.iter().map(|d| {
+        let mut j = d.to_json();
+        if j["file"].is_null() {
+            j["file"] = json!(entry);
+        }
+        j
+    }).collect();
+    json!({ "diagnostics": diags })
 }

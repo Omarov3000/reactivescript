@@ -68,6 +68,25 @@ SOLID_VITE_PLUGIN=../../solid-vite-plugin node test/vite.mjs   # every example a
 `test/vite.mjs` needs a built checkout of solid-vite-plugin with built-in
 `.rx` (solidjs/solid-vite-plugin#471, released in 3.0.0-next.57); it does not take the package from npm yet.
 
+### Incremental compilation
+
+`createSession(entry, target?, moduleName?, spa?)` takes the same arguments as
+`app`. `session.build()` returns the same JSON text as `app`. The session
+keeps the files it reads and accepts edits with `session.update(path, text)`.
+An edit can use an absolute path or a path relative to the entry's directory.
+Edits stay in memory, so callers can compile unsaved source.
+
+Each successful update returns JSON with the entry, changed `modules`, the
+full `css` stylesheet, and a `removed` list of module paths. On diagnostics
+or a compile error it returns the same shape as `app`. The next successful
+delta is relative to the last successful result. `session.stats()` counts
+parses, usage analyses, checks, and emissions in the last call.
+
+Run `bun ./test/incremental.mjs` to compare updates against `app` over seeded
+programs and measure per-edit time.
+
+### Vite
+
 What happens to a `.rx` module in Vite:
 
 - **Entries find themselves.** JavaScript imports only a program's entry,

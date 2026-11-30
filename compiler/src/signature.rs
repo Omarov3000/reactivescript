@@ -42,14 +42,14 @@ impl Catch {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PropSig {
     pub f: Catch,
     pub p: Catch,
     pub rendered: bool,
     pub action: Option<(Catch, String)>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Own {
     pub cls: String,
     pub what: String,
@@ -65,13 +65,19 @@ pub struct CompSig {
     /// O-3: the props it stores where they outlive it — "module", or a provision's key.
     pub stored: IndexMap<String, Vec<String>>,
 }
-#[derive(Debug, Clone)]
+impl PartialEq for CompSig {
+    fn eq(&self, other: &Self) -> bool {
+        self.own == other.own && self.requires == other.requires && self.shape == other.shape
+            && self.props.iter().eq(other.props.iter()) && self.stored.iter().eq(other.stored.iter())
+    }
+}
+#[derive(Debug, Clone, PartialEq)]
 pub struct SigParam {
     pub name: String,
     pub r#ref: bool,
     pub ty: Option<String>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ExportSig {
     Source { question: bool, rows: Vec<String>, fails: Vec<String> },
     Eq { rows: Vec<String>, fails: Vec<String>, io: bool },

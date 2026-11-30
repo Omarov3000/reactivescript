@@ -57,6 +57,7 @@ enum State {
 
 struct Loader<'r> {
     read: &'r dyn Fn(&str) -> Option<String>,
+    parser: &'r mut dyn ModuleParser,
     programs: HashMap<String, Program>,
     order: Vec<String>,
     diags: Vec<Diagnostic>,
@@ -67,6 +68,23 @@ struct Loader<'r> {
     recover: bool,
     parse_errors: Vec<ParseError>,
 }
+
+pub(crate) trait ModuleParser {
+    fn program(&mut self, _path: &str, text: &str) -> Result<Program, ParseError> {
+        parse_program(text)
+    }
+
+    fn declaration(&mut self, _path: &str, text: &str) -> Result<Vec<JsDecl>, ParseError> {
+        parse_declarations(text)
+    }
+
+    fn signature(&mut self, path: &str, text: &str, module: &str) -> Result<ModSig, ParseError> {
+        parse_signature(text, module).map_err(|e| ParseError(e.0, None, Some(path.to_owned()), "PARSE"))
+    }
+}
+
+struct Uncached;
+impl ModuleParser for Uncached {}
 
 /// MO-10c: the file a package import resolves to, as a bundler finds it — `node_modules` up from the importer, the
 /// package's `exports` (a subpath, then the first of its conditions that a Solid build sets, in the package's order; `*`
@@ -160,7 +178,7 @@ impl Loader<'_> {
             self.parse_errors.extend(errs.into_iter().map(|e| ParseError(e.0, e.1, Some(path.to_string()), e.3)));
             p
         } else {
-            parse_program(&src).map_err(|e| ParseError(format!("{}: {}", path, e.0), e.1, Some(path.to_string()), e.3))?
+            self.parser.program(path, &src).map_err(|e| ParseError(format!("{}: {}", path, e.0), e.1, Some(path.to_string()), e.3))?
         };
         self.state.insert(path.to_string(), State::Busy);
         for d in p.decls.iter_mut() {
@@ -172,7 +190,7 @@ impl Loader<'_> {
                 let dts = pkg_dts.unwrap_or_else(|| join_path(path, &(replace_js_ext(from) + ".d.rx")));
                 if !self.declarations.contains_key(&dts) {
                     if let Some(src) = (self.read)(&dts) {
-                        let ds = parse_declarations(&src).map_err(|e| ParseError(format!("{}: {}", dts, e.0), e.1, Some(dts.clone()), e.3))?;
+                        let ds = self.parser.declaration(&dts, &src).map_err(|e| ParseError(format!("{}: {}", dts, e.0), e.1, Some(dts.clone()), e.3))?;
                         self.declarations.insert(dts.clone(), ds);
                     }
                 }
@@ -208,7 +226,7 @@ impl Loader<'_> {
                 // MO-9: no body — its signature, read in place
                 let dts = to.strip_suffix(".rx").map(|s| format!("{}.d.rx", s)).unwrap_or_else(|| to.clone());
                 if let Some(sig) = (self.read)(&dts) {
-                    let s = parse_signature(&sig, &to).map_err(|e| ParseError(e.0, None, Some(dts.clone()), "PARSE"))?;
+                    let s = self.parser.signature(&dts, &sig, &to)?;
                     self.signatures.insert(to.clone(), s);
                     continue;
                 }
@@ -234,15 +252,18 @@ impl Loader<'_> {
 
 /// Load `entry` and everything it imports from `.rx`. `read` returns a module's source, or `None` when there is none.
 pub fn load_modules(entry: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<ModuleSet, ParseError> {
-    load(entry, read, false)
+    load_with_parser(entry, read, false, &mut Uncached)
 }
 /// CP-8e: an editor's load. Each module is parsed recovering (`parse_program_recovering`), its errors in `parse_errors`;
 /// a declaration file that does not parse is still an error.
 pub fn load_modules_recovering(entry: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<ModuleSet, ParseError> {
-    load(entry, read, true)
+    load_with_parser(entry, read, true, &mut Uncached)
 }
-fn load(entry: &str, read: &dyn Fn(&str) -> Option<String>, recover: bool) -> Result<ModuleSet, ParseError> {
-    let mut l = Loader { read, programs: HashMap::new(), order: vec![], diags: vec![], declarations: IndexMap::new(), signatures: IndexMap::new(), sources: HashMap::new(), state: HashMap::new(), recover, parse_errors: vec![] };
+pub(crate) fn load_with_parser(
+    entry: &str, read: &dyn Fn(&str) -> Option<String>, recover: bool,
+    parser: &mut dyn ModuleParser,
+) -> Result<ModuleSet, ParseError> {
+    let mut l = Loader { read, parser, programs: HashMap::new(), order: vec![], diags: vec![], declarations: IndexMap::new(), signatures: IndexMap::new(), sources: HashMap::new(), state: HashMap::new(), recover, parse_errors: vec![] };
     l.visit(entry, &[])?;
     Ok(ModuleSet { entry: entry.to_string(), programs: l.programs, order: l.order, diags: l.diags, declarations: l.declarations, signatures: l.signatures, sources: l.sources, parse_errors: l.parse_errors })
 }

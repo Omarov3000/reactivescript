@@ -838,3 +838,5 @@ module.exports = nativeBinding
 module.exports.app = nativeBinding.app
 module.exports.analyze = nativeBinding.analyze
 module.exports.projectionPrelude = nativeBinding.projectionPrelude
+module.exports.createSession = nativeBinding.createSession
+module.exports.CompilerSession = nativeBinding.CompilerSession

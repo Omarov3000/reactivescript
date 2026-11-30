@@ -6,14 +6,17 @@ import path from "node:path";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 
-const { app } = createRequire(import.meta.url)("../index.js");
+const { app, createSession } = createRequire(import.meta.url)("../index.js");
 const examples = fileURLToPath(new URL("../../examples/", import.meta.url));
 let fail = 0;
 // the last: a client-only build (08 CN-3d), as the Vite front end asks for one
 for (const [entry, target, spa] of [["todo.rx", "dom"], ["todo.rx", "ssr"], ["shop/main.rx", "universal"], ["shop/main.rx", "dom", true]]) {
-  const out = JSON.parse(app(path.join(examples, entry), target, null, spa));
+  const filename = path.join(examples, entry);
+  const full = app(filename, target, null, spa);
+  const out = JSON.parse(full);
   const modules = Object.keys(out.modules ?? {});
-  const ok = modules.length > 0 && !out.error && !out.diagnostics;
+  const ok = modules.length > 0 && !out.error && !out.diagnostics
+    && createSession(filename, target, null, spa).build() === full;
   if (!ok) fail++;
   console.log(`${ok ? "✓" : "✗"} ${entry} (${target}${spa ? ", client-only" : ""}): ${ok ? `${modules.length} modules` : JSON.stringify(out).slice(0, 300)}`);
 }

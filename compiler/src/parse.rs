@@ -477,7 +477,7 @@ fn shape_of(t: &str) -> Shape {
 }
 
 /// MO-8: a declaration file (`api.d.rx`) for a JS module.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum JsDecl {
     /// ret: the type text with `ref` taken out (for TY); MO-10: refs (ref parameters), shape (what the result is),
     /// instantiates (written, or inferred from a ref on either side)
