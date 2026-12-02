@@ -46,6 +46,7 @@ Expr      ::= lit | x | op(Expr*) | f(Expr*)  -- pure
 Markup    ::= Element | Control                  -- at block level, control forms are bare
 Element   ::= <tag attr={Expr}*> (Element | text | {Expr} | {Control})* </tag>
             | <C attr={Expr}*> Markup* </C>      -- RG-4a: component application (C capitalised)
+            | <path attr={Expr}*> Markup* </path> -- RG-4a: component value (path is dot separated)
 Control   ::= if Expr RBlock else RBlock         -- each branch is a reactive block (region)
             | for x in Expr RBlock               -- each row is a reactive block; keyed form: 06-stores
             | loading [on(Expr)] fallback { Markup* } RBlock    -- 05 H-5/H-6

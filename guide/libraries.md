@@ -19,6 +19,7 @@ export pure fn createEventListener(target: EventTarget, type: string, handler: (
   the call.
 - **A function in a result is io.** A setter can be called only in imperative code (an action, a handler).
 - **Anything else is a value.** A store a library returns is a value whose fields track, as in Solid.
+- In an action, a method receiver is read through its path. A store passed as an argument is snapshotted at the selected value.
 - **`instantiates`** says the call creates state and must run once. It is inferred from any `ref`, so you write it
   only for a primitive with no `ref` on either side (one that registers a listener, or returns a store).
 - `pure fn` is right for a primitive: making it writes nothing but its own state.

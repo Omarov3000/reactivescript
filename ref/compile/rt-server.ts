@@ -1,3 +1,4 @@
+import { componentValue, ComponentValue, missingContext } from "./component-values.ts";
 // The server runtime (10-server): the same `__rt` API the compiled modules call (ref/compile/rt.ts), over solid-js 2.0's
 // server build. What runs on the server is what the mount needs — equations, source initializers, awaits, the view —
 // and nothing an instant after it would (SV-2): effects, actions and handlers do not run. The view renders to HTML
@@ -212,19 +213,21 @@ export function createApp(opts: { api?: Record<string, (...a: any[]) => unknown>
     preOr: (v: unknown, init: () => unknown) => v === undefined ? init() : v,
 
     module(key: unknown, factory: (rt: unknown) => Record<string, unknown>) { let m = modules.get(key); if (!m) { m = factory(app); modules.set(key, m); } return m; },
+    componentValue, ComponentValue,
     // ---- context (RG-7): the server build's owner context, keyed by the declaration ----
     owner: () => getOwner(),
     context(name: string, dflt: (() => unknown) | null): Ctx { return { name, id: Symbol(name), dflt, owner: getOwner(), dv: dflt ? { get: createMemo(dflt as any) as Acc } : null }; },
     provide(c: Ctx, e: Entry) { const o = getOwner() as any; o._context = { ...o._context, [c.id]: e }; },
-    use(c: Ctx, owner: Owner): Entry {
+    use(c: Ctx, owner: Owner, component?: string): Entry {
       const e = ((owner ?? getOwner()) as any)?._context?.[c.id]; if (e) return e;
       if (c.dv) return c.dv;
-      throw new Error(`RG-7b: no provision for ${c.name}`);
+      throw missingContext(c.name, component);
     },
-    useGet(c: Ctx, owner: Owner) { const e = app.use(c, owner); return e.get ? e.get() : e.value; },
+    useGet(c: Ctx, owner: Owner, component?: string) { const e = app.use(c, owner, component); return e.get ? e.get() : e.value; },
     runWithOwner,
 
-    snapshot(get: Acc) { try { return untrack(() => solidSnapshot(get())); } catch (e) { if (e instanceof NotReadyError) return PENDING_MARK; throw e; } },
+    read(get: Acc) { try { return untrack(get); } catch (e) { if (e instanceof NotReadyError) return PENDING_MARK; throw e; } },
+    snapshot(get: Acc) { return app.read(() => solidSnapshot(get())); },
     errorClass: (name: string, params: string[], message: (...args: unknown[]) => unknown) => errorClass(name, params, message, `${name}#${classSeq++}`),   // a declaration's identity, sent with its failures (SV-5a)
     isA, PANIC, catchMemo: catchAcc, tryCatch, catchRead,
     throw: (e: unknown): never => { throw e; },

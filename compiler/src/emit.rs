@@ -83,6 +83,7 @@ type Env = usize;
 #[derive(Clone, Default)]
 struct Ctx {
     imp: bool,
+    path: bool,
     gen: bool,
     is_async: bool,
     tail: bool,
@@ -680,7 +681,7 @@ impl<'p> Gen<'p> {
                     MarkupKind::El { tag, attrs, children } if tag.is_empty() => out.extend(tree(next_id, children)),
                     MarkupKind::El { tag, attrs, children } => {
                         *next_id += 1;
-                        let kind = if tag.as_bytes()[0].is_ascii_lowercase() { ElementKind::Native(tag.clone()) } else { ElementKind::Component };
+                        let kind = if !tag.contains('.') && tag.as_bytes()[0].is_ascii_lowercase() { ElementKind::Native(tag.clone()) } else { ElementKind::Component };
                         let attributes = attrs
                             .iter()
                             .filter(|a| !is_handler(&a.name) && a.name != "...")
@@ -1437,6 +1438,7 @@ impl<'p> Gen<'p> {
     fn component(&mut self, d: &Decl, env: Env) -> R<S> {
         let Decl::Component { name, props, decls, view, .. } = d else { unreachable!() };
         let inner = self.new_env(Some(env));
+        self.set(inner, "$#component", val(name.clone()));
         self.set(inner, props, val(mg(props)));
         let body = self.block(decls, view, inner, None, true)?;
         Ok(S::Func(Func { name: Some(cm(name)), params: vec![P::Id(mg(props))], directives: vec![], body, is_async: false, generator: false }))
@@ -1529,10 +1531,15 @@ impl<'p> Gen<'p> {
                     Some(first) => it.fold(first, |a, b| bin("+", a, b)),
                 }
             }
-            ExprKind::Member { o, p, .. } => E::Member(Box::new(self.expr(o, env, &sub)?), p.clone(), true),
+            ExprKind::Member { o, p, .. } => {
+                let o = self.expr(o, env, &Ctx { path: true, ..sub.clone() })?;
+                let member = E::Member(Box::new(o), p.clone(), true);
+                if ctx.imp && !ctx.path { rtc("snapshot", vec![thunk(member)]) } else { member }
+            }
             ExprKind::Index { o, i, .. } => {
-                let o = self.expr(o, env, &sub)?;
-                E::Index(Box::new(o), Box::new(self.expr(i, env, &sub)?), true)
+                let o = self.expr(o, env, &Ctx { path: true, ..sub.clone() })?;
+                let index = E::Index(Box::new(o), Box::new(self.expr(i, env, &Ctx { path: false, ..sub.clone() })?), true);
+                if ctx.imp && !ctx.path { rtc("snapshot", vec![thunk(index)]) } else { index }
             }
             // 07 CSS-5
             ExprKind::StyleMap { css, line } => self.class_map(css, *line)?,
@@ -1553,10 +1560,10 @@ impl<'p> Gen<'p> {
                         return Ok(rtc(n, xs));
                     }
                 }
-                let callee = if let ExprKind::Member { o, p, .. } = &f.k { E::Member(Box::new(self.expr(o, env, &sub)?), p.clone(), true) } else { self.expr(f, env, &sub)? };
+                let callee = self.expr(f, env, &Ctx { path: true, ..sub.clone() })?;
                 let mut xs = vec![];
                 for a in args {
-                    xs.push(self.expr(a, env, &sub)?);
+                    xs.push(self.expr(a, env, &Ctx { path: false, ..sub.clone() })?);
                 }
                 call(callee, xs)
             }
@@ -1601,7 +1608,7 @@ impl<'p> Gen<'p> {
                     }
                 }
             }
-            ExprKind::Use(n) => rtc("useGet", vec![self.reference(n, env, &Ctx { dynamic: ctx.dynamic, ..Ctx::default() })?, id("__o")]),
+            ExprKind::Use(n) => rtc("useGet", vec![self.reference(n, env, &Ctx { dynamic: ctx.dynamic, ..Ctx::default() })?, id("__o"), self.lookup(env, "$#component").map(|b| str(b.js)).unwrap_or_else(undef)]),
             ExprKind::Bin { op, l, r } => {
                 let l = self.expr(l, env, &sub)?;
                 let r = self.expr(r, env, &sub)?;
@@ -1640,8 +1647,8 @@ impl<'p> Gen<'p> {
             return fail(format!("unbound {name}"));
         };
         match b.kind {
-            Kind::Acc | Kind::Src => Ok(if ctx.imp { rtc("snapshot", vec![id(b.js)]) } else { call(id(b.js), vec![]) }),
-            Kind::Comp => fail(format!("component {name} used as a value")),
+            Kind::Acc | Kind::Src => Ok(if ctx.imp { rtc(if ctx.path { "read" } else { "snapshot" }, vec![id(b.js)]) } else { call(id(b.js), vec![]) }),
+            Kind::Comp => Ok(rtc("componentValue", vec![id(b.js), str(name)])),
             _ => Ok(id(b.js)),
         }
     }
@@ -1858,6 +1865,18 @@ impl<'p> Gen<'p> {
                 } else {
                     Child::Jsx(Jsx::Frag(self.kids(children, env)?, line))
                 }
+            }
+            MarkupKind::El { tag, attrs, children } if tag.contains('.') => {
+                let (root, path) = tag.split_once('.').unwrap();
+                let value = path.split('.').fold(self.reference(root, env, &re)?, |value, field| E::Member(Box::new(value), field.into(), true));
+                let mut xs = vec![("$component".into(), AttrValue::Expr(value))];
+                for a in attrs {
+                    xs.push(self.attr(&a.name, &a.e, env)?);
+                }
+                if children.is_empty() {
+                    xs.push(("children".into(), AttrValue::Expr(E::Arr(vec![]))));
+                }
+                el(JsxName::Member("__rt".into(), "ComponentValue".into()), xs, self.kids(children, env)?, children.is_empty())
             }
             MarkupKind::El { tag, attrs, children } if tag.as_bytes()[0].is_ascii_uppercase() => {
                 let Some(b) = self.lookup(env, tag).filter(|b| b.kind == Kind::Comp) else { return fail(format!("unknown component {tag}")) };

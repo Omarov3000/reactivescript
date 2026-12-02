@@ -126,7 +126,10 @@ A component is a function from a props value to a region whose tail is a view.
   markup. It may appear only in a view; there is no expression-position
   application. Applying `C` creates a region nested in the view's region, with
   the view's lifetime (an `if` branch or `for` row that contains `<C/>` owns
-  it).
+  it). A declared or imported component is a value of type
+  `(props: P) => View` when passed as a prop or stored in a record.
+  A dot-separated member tag such as `<props.row title={title} />` applies
+  that value in markup. Each application owns its own component region.
 - **RG-4b (Props are one structured equation).** `props` is a single value
   whose fields are equations: `props.x` and `{ x } = props` are projections and
   keep updating. A prop is never a snapshot unless the body takes one (E-4,
@@ -138,8 +141,8 @@ A component is a function from a props value to a region whose tail is a view.
 - **RG-4c (Children).** `children` is a view value evaluated in the *caller's*
   region: its readers are the caller's, its lifetime is the caller's, and the
   child only decides where it is placed. A child that needs to create its
-  content more than once, or conditionally own it, asks for a function prop
-  instead, which is ordinary.
+  content more than once, or conditionally own it, takes a component-valued
+  prop and applies it with a member tag.
 - **RG-4d (No return channel).** A component body evaluates to its view and
   nothing else. To expose a value upward, the caller passes a handler (or an
   action) the child calls: a source passed as a prop is read-only in the child
@@ -187,8 +190,10 @@ palette = (use theme).palette           // used: in any region beneath — the n
   track. A `use` with no provision above on some path of the static
   application tree is `CONTEXT_NOT_FOUND` — unless the context has a
   default, `context density: number = 1`, which is the value where nothing
-  above provides it. A component body sees the caller's provisions, never
-  the caller's locals.
+  above provides it. The checker has no static path for applications through
+  member tags. An unfulfilled read there raises `CONTEXT_NOT_FOUND` at
+  runtime with the component and context names. A component body sees the
+  caller's provisions, never the caller's locals.
 - **RG-7c (Writing through a provision) — withdrawn 2026-10-31.** A
   context is read beneath its provision; `use x := …` is
   `WRITE_TO_NON_SOURCE` (O-4) and `context x: source T` is

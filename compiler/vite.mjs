@@ -7,9 +7,9 @@
 // its own stylesheet. Solid's plugin then takes it the way it takes lowered `.tsrx`: primitive
 // names, `lazy()`, the HMR refresh pass, server functions (12 SF-7a), the stylesheet as a CSS module.
 //
-// Entries find themselves. JavaScript imports only a program's entry (its default export mounts the app); an `.rx`
-// dependency is a factory over the app (09 MO-1b) that only `.rx` imports. So an `.rx` module imported plainly is an
-// entry: one compiler session per entry and target (CP-2) checks the graph and publishes modules as they change.
+// Entries find themselves. A default component is an executable entry. A plain JavaScript import of a named
+// component gets a factory over the runtime so its caller can supply props. An `.rx` dependency is a module factory
+// (09 MO-1b). One compiler session per entry and target (CP-2) checks the graph and publishes changed modules.
 // The crate's output imports its dependencies as `./x.rx?rx-dep`, and a dependency is served from the session
 // of a program that contains it. A module several programs share is one module: its instance is keyed by its factory
 // (11 CP-4b `module`), not by its place in a program.
@@ -17,6 +17,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { FileSession } from "./session.mjs";
+import compiler from "./index.js";
 
 const DEP = "rx-dep";
 // the page each code points to: the package's copy (scripts/guide.mjs), else the repository's
@@ -71,6 +72,15 @@ export default function rx() {
     return session;
   }
 
+  function namedProgram(entries, file, options, hot) {
+    const entry = `${file}.vite-entry.rx`;
+    const session = program(entries, entry, options, hot);
+    if (!session.modules.has(file)) {
+      session.update(entry, `import {} from ${JSON.stringify("./" + path.basename(file))}`);
+    }
+    return session;
+  }
+
   function containing(entries, file, options, root, hot) {
     for (const session of entries.values()) {
       if (!session.inputs.has(file)) continue;
@@ -89,7 +99,7 @@ export default function rx() {
   }
 
   return {
-    compile(_source, { id, moduleId, ssr, root, solid, addWatchFile, hot }) {
+    compile(source, { id, moduleId, ssr, root, solid, addWatchFile, hot }) {
       const file = path.resolve(id);
       const target = solid.generate === "ssr" ? "ssr" : solid.generate === "universal" ? "universal" : "dom";
       const moduleName = solid.moduleName ?? "@solidjs/web";
@@ -102,11 +112,23 @@ export default function rx() {
       if (!ssr) clientTargets.add(entries);
       // Solid reads the edited module's CSS after the hook using a plain id, including for a dependency.
       const cssRead = !ssr && hot === undefined && cssReads.delete(file);
+      let names = [];
+      if (!cssRead && !isDep(moduleId)) {
+        try {
+          const components = JSON.parse(compiler.parse(source, file)).decls
+            .flatMap(decl => decl.Component ? [decl.Component] : []);
+          if (!components.some(component => component.is_default)) {
+            names = components.filter(component => component.exported).map(component => component.name);
+          }
+        } catch {
+          // The session reports syntax errors with mapped positions and hints.
+        }
+      }
       const session = cssRead
         ? entries.get(file) ?? [...entries.values()].find(session => session.inputs.has(file))
         : isDep(moduleId)
           ? containing(entries, file, options, path.resolve(root ?? process.cwd()), hot)
-          : program(entries, file, options, hot);
+          : names.length ? namedProgram(entries, file, options, hot) : program(entries, file, options, hot);
       if (!session) return null;
       if (!cssRead && (!hot || session.entry === file)) {
         for (const [input, stamp] of session.inputs) {
@@ -121,7 +143,8 @@ export default function rx() {
       if (cssRead && !m) return null;
       if (!m) throw new Error(`Missing compiled module for ${file}`);
       // CSS-4: each module links its own stylesheet, so a module several programs share links it once
-      return { code: tagDeps(m.code), map: m.map, css: m.css ?? "" };
+      const wrappers = names.map(name => `export const ${name} = app => props => app.module(module, module)[${JSON.stringify(name)}](props);`);
+      return { code: [tagDeps(m.code), ...wrappers].join("\n"), map: m.map, css: m.css ?? "" };
     },
 
     async hotUpdate({ file, modules, read }) {

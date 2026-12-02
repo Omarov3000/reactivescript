@@ -452,6 +452,7 @@ ObjPattern ::= "{" (Name (":" Bind | ("=" Expr)?)) ,* ("..." Name)? "}"   -- an 
 Bind      ::= (Name | Pattern) ("=" Expr)?                           -- a default applies when the field is `undefined`
 RBlock    ::= Decl* Markup*
 Markup    ::= JSXElement | "{" Expr "}" | Control
+MemberTag ::= Name ("." Name)+                                    -- a component value (RG-4a)
 Control   ::= "if" Expr "{" RBlock "}" ("else" ("{" RBlock "}" | Control))?   -- `else if c {…}` is `else { if c {…} }`
             | "for" Name "in" Expr "{" RBlock "}"
             | "loading" ("on" "(" Expr ")")? "fallback" "{" RBlock "}" "{" RBlock "}"

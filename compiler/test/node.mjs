@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import vite from "../vite.mjs";
 
 const { app, createSession, parse } = createRequire(import.meta.url)("../index.js");
 const program = JSON.parse(parse("source count := 1", "sample.rx"));
@@ -46,6 +47,87 @@ const keyedCode = Object.values(keyed.modules).map(m => m.code).join("\n");
 assert.match(keyedCode, /keyed:\s*[^=]+=>[^,\n]+\.id/);
 assert.match(keyedCode, /v\$row\(\)\??\.title/);
 console.log("✓ keyed collections lower to For with key and row accessor");
+
+const compileFixture = (name, source) => {
+  const file = path.join(dir, name + ".rx");
+  writeFileSync(file, source);
+  return JSON.parse(app(file, "dom", null, true));
+};
+const componentValues = compileFixture("component-values", `
+context label: string
+component Card() {
+  text = use label
+  source count := 0
+  <button onClick={() => { count := n => n + 1 }}>{text}{count}</button>
+}
+component Twice(props: { view: () => View }) {
+  <props.view />
+  <props.view></props.view>
+}
+export default component App() {
+  provide label = "card"
+  source rows := [{ id: 1, view: Card }]
+  cards key id = rows
+  <Twice view={Card} />
+  <button onClick={() => { rows := old => [...old, { id: 2, view: Card }] }}>Add</button>
+  for row in cards { <row.view /> }
+}
+`);
+const foreignPath = compileFixture("foreign-path", `
+context data
+component Child() {
+  record = use data
+  action invoke() { record.client.call(record.reactiveField) }
+  <button onClick={invoke}>Run</button>
+}
+export default component App(props) {
+  source field := { value: 1 }
+  provide data = { client: props.client, reactiveField: field }
+  <Child />
+}
+`);
+let conformanceFailed = false;
+for (const [name, result, verify] of [
+  ["component values", componentValues, code => code.includes("__rt.ComponentValue")],
+  ["foreign paths", foreignPath, code => !code.includes("__rt.snapshot(v$record)") && code.includes("__rt.snapshot(")],
+]) {
+  const code = Object.values(result.modules ?? {}).map(m => m.code).join("\n");
+  if (result.error || result.diagnostics || !verify(code)) {
+    conformanceFailed = true;
+    console.error(`✗ ${name}: ${JSON.stringify(result.diagnostics ?? result.error ?? code.slice(code.indexOf("v$invoke"), code.indexOf("v$invoke") + 300))}`);
+  } else console.log(`✓ ${name}`);
+}
+assert.ok(!conformanceFailed, "component and imperative path conformance");
+const expressionCall = compileFixture("component-call", `
+component Card() { <p>Card</p> }
+export default component App() {
+  view = Card()
+  {view}
+}
+`);
+assert.match(JSON.stringify(expressionCall), /COMPONENT_AS_VALUE/);
+const staticContext = compileFixture("static-context", `
+context label: string
+component Card() {
+  text = use label
+  <p>{text}</p>
+}
+export default component App() {
+  <Card />
+}
+`);
+assert.match(JSON.stringify(staticContext), /CONTEXT_NOT_FOUND/);
+console.log("✓ expression calls and missing statically visible provisions still fail checks");
+
+const namedSource = 'export component Root(props: { text: string }) { <p>{props.text}</p> }';
+const namedFile = path.join(dir, "named.rx");
+writeFileSync(namedFile, namedSource);
+const namedModule = vite().compile(namedSource, {
+  id: namedFile, moduleId: namedFile, ssr: false, root: dir,
+  solid: { generate: "dom", hydratable: false }, addWatchFile() {},
+});
+assert.match(namedModule.code, /export const Root = app => props => app\.module\(module, module\)\["Root"\]\(props\)/);
+console.log("✓ Vite named component imports forward their props");
 
 writeFileSync(path.join(dir, "util.js"), "export const greet = n => `hi ${n}`;\n");
 writeFileSync(path.join(dir, "main.rx"), [

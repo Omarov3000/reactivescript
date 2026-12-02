@@ -1,13 +1,19 @@
-import { actionDepth, snapshot as solidSnapshot } from "@solidjs/signals";
+import { $TARGET, actionDepth, snapshot as solidSnapshot } from "@solidjs/signals";
+
+function isStore(value: unknown): value is object {
+  return value !== null && typeof value === "object" && $TARGET in value;
+}
 
 /** A held action can see less than Solid's snapshot of the same store. */
 export function readSnapshot(value: unknown): unknown {
+  // Plain context records and opaque library handles belong to their caller.
+  if (!isStore(value)) return value;
   const snapshot = solidSnapshot(value);
   return actionDepth ? visible(value, snapshot, new WeakMap()) : snapshot;
 }
 
 function visible(value: unknown, snapshot: unknown, seen: WeakMap<object, object>): unknown {
-  if (Object.is(value, snapshot) || value === null || typeof value !== "object") return value;
+  if (Object.is(value, snapshot) || !isStore(value)) return value;
   const array = Array.isArray(value);
   const proto = Object.getPrototypeOf(value);
   if (!array && proto !== Object.prototype && proto !== null) return value;

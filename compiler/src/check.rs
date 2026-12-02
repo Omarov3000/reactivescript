@@ -64,7 +64,7 @@ fn is_handler(attr: &str) -> bool {
     b.len() > 2 && b[0] == b'o' && b[1] == b'n' && (b[2].is_ascii_uppercase() || b[2] == b':')
 }
 fn is_upper_tag(tag: &str) -> bool {
-    tag.as_bytes().first().is_some_and(|c| c.is_ascii_uppercase())
+    !tag.contains('.') && tag.as_bytes().first().is_some_and(|c| c.is_ascii_uppercase())
 }
 static ROW_WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^((?:io|pending|lane|fails\([^)]*\))\s+)+").unwrap());
 static DOLLAR_PARAM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\$\d+$").unwrap());
@@ -2202,7 +2202,6 @@ impl<'a> Checker<'a> {
                 if let Some(s) = s {
                     self.read(s, ctx, false, field);
                     match self.syms[s].kind {
-                        SymKind::Comp => self.err("COMPONENT_AS_VALUE", "RG-4a", format!("component {} used as a value: apply it in a view", name)),
                         SymKind::Context => self.err("CONTEXT_AS_VALUE", "RG-7", format!("context {} used as a value: read the nearest provision with `use {}`", name, name)),
                         _ => {}
                     }
@@ -2958,6 +2957,13 @@ impl<'a> Checker<'a> {
                     self.readers.push(ReaderRec { region, e, env, line: self.line });
                 }
                 MarkupKind::El { tag, attrs, children } => {
+                    if let Some((root, member)) = tag.split_once('.') {
+                        self.comp("reader", env, None, Some(tag.clone()), |c| {
+                            if let Some(symbol) = c.resolve(root, env, Ctx::reactive()) {
+                                c.read(symbol, Ctx::reactive(), false, member.split('.').next());
+                            }
+                        });
+                    }
                     if is_upper_tag(tag) {
                         let s = self.lookup(env, tag);
                         let is_comp = s.is_some_and(|s| self.syms[s].kind == SymKind::Comp);
@@ -3103,6 +3109,9 @@ impl<'a> Checker<'a> {
                         self.shape_walk(children, anc, scoped, env, sh, roots);
                         continue;
                     }
+                    if tag.contains('.') {
+                        continue;
+                    }
                     if is_upper_tag(tag) {
                         let Some(s) = self.lookup(env, tag) else { continue };
                         if self.syms[s].kind != SymKind::Comp {
@@ -3185,6 +3194,10 @@ impl<'a> Checker<'a> {
                 MarkupKind::El { tag, children, .. } => {
                     if tag.is_empty() {
                         self.content_check(children, env, anc);
+                        continue;
+                    }
+                    if tag.contains('.') {
+                        self.content_check(children, env, &[]);
                         continue;
                     }
                     if is_upper_tag(tag) {

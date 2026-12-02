@@ -2166,6 +2166,9 @@ fn parse_element(c: &mut Cursor) -> R<Markup> {
         return Ok(mk(MarkupKind::El { tag: String::new(), attrs: vec![], children }));
     }
     let Some(tag) = c.tag_name() else { return c.fail("tag") };
+    if tag.contains('.') && tag.split('.').any(|part| IDENT.find(part).is_none_or(|m| m.end() != part.len())) {
+        return c.fail("a member tag is a name followed by dot-separated fields");
+    }
     if tag == "style" {
         c.ws(true);
         if !c.eat(">") {

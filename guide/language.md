@@ -127,3 +127,15 @@ the rest on with a spread, `<button {...rest}>` or `<Inner {...rest} />`: later 
 
 A prop that takes a handler is named `on…` and typed as a function: `props: { onPick: (id: number) => void }`, passed
 as `<Row onPick={id => { selected := id }} />` and called from the component's own handlers (`props.onPick(id)`).
+
+Pass or store a declared component by name when a recipient needs to own an instance. A member tag applies the
+component, and each application owns its own state.
+
+```rx
+component Twice(props: { row: (props: { title: string }) => View }) {
+  <props.row title="First" />
+  <props.row title="Second" />
+}
+```
+
+Use `<Twice row={Card} />` to supply the component. Contexts are resolved where each instance is rendered.

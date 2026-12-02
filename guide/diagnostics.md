@@ -1058,13 +1058,13 @@ export default component App() {
 
 ### COMPONENT_AS_VALUE
 
-A component is applied in markup, `<Greeting name="x" />`, not stored or called as a function (RG-4a).
+A component can be passed as a prop or stored in a record. Apply it in markup, as `<Greeting name="x" />` or `<props.greeting name="x" />` (RG-4a).
 
 ```rx before
 component Greeting(props) { <p>{props.name}</p> }
 export default component App() {
-  x = Greeting
-  <p>{x}</p>
+  x = Greeting({ name: "x" })
+  {x}
 }
 ```
 

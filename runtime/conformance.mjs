@@ -3,6 +3,86 @@ import { DEV, For, Loading, createMemo, createRoot, flush } from "solid-js";
 import { createApp } from "./dist/web.js";
 
 const check = process.argv[2];
+if (!check || check === "foreign") {
+  const { dispose, invoke, argument } = createRoot(dispose => {
+    const app = createApp({});
+    const calls = [];
+    const client = new Proxy({}, {
+      get(_target, key) {
+        assert.equal(key, "call", "do not probe the foreign handle");
+        return function (value) {
+          assert.equal(this, client);
+          calls.push(structuredClone(value));
+        };
+      },
+    });
+    const [field] = app.source("field", { value: 1 });
+    const context = app.context("data", null);
+    app.provide(context, { get: () => ({ client, reactiveField: field() }) });
+    const owner = app.owner();
+    const record = () => app.useGet(context, owner, "Child");
+    const invoke = app.action(function* () {
+      app.read(record).client.call(app.snapshot(() => app.read(record).reactiveField));
+    });
+    return { dispose, invoke, argument: calls };
+  });
+  try {
+    await invoke();
+    assert.deepEqual(argument, [{ value: 1 }]);
+  } finally { dispose(); }
+  console.log("✓ imperative context paths preserve the foreign receiver and snapshot the argument");
+}
+
+if (!check || check === "components") {
+  const readView = value => {
+    while (typeof value === "function") value = value();
+    return value;
+  };
+  const { dispose, app, view, add, first, second, missing, Card } = createRoot(dispose => {
+    const app = createApp({});
+    const label = app.context("label", null);
+    const absent = app.context("absent", null);
+    app.provide(label, { value: "card" });
+    const Card = app.componentValue(() => {
+      const [count, write] = app.source("count", 0);
+      return { label: app.useGet(label, app.owner(), "Card"), count, increment: () => write.set(n => n + 1) };
+    }, "Card");
+    const first = app.ComponentValue({ $component: Card });
+    const second = app.ComponentValue({ $component: Card });
+    const missing = app.componentValue(() => app.useGet(absent, app.owner(), "Missing"), "Missing");
+    const [rows, write] = app.source("rows", [{ id: 1, view: Card }]);
+    const view = For({
+      get each() { return rows(); },
+      keyed: row => row.id,
+      children: row => app.ComponentValue({ get $component() { return row().view; } }),
+    });
+    return { dispose, app, view, add: () => write.set(old => [...old, { id: 2, view: Card }]), first, second, missing, Card };
+  });
+  try {
+    const card = readView(first);
+    card.increment();
+    const row = readView(view()[0]);
+    row.increment();
+    flush();
+    assert.equal(card.label, "card");
+    assert.equal(card.count(), 1);
+    assert.equal(readView(second).count(), 0);
+    add();
+    flush();
+    assert.equal(view().length, 2);
+    assert.equal(readView(view()[0]), row);
+    assert.equal(row.count(), 1);
+    assert.equal(readView(view()[1]).count(), 0);
+    assert.throws(Card, /COMPONENT_AS_VALUE/);
+    assert.throws(() => readView(app.ComponentValue({ $component: missing })), error => {
+      assert.match(error.message, /CONTEXT_NOT_FOUND.*<Missing>.*absent/);
+      assert.equal((error.cause ?? error).code, "CONTEXT_NOT_FOUND");
+      return true;
+    });
+  } finally { dispose(); }
+  console.log("✓ component values create independent regions, preserve keyed rows and resolve site context");
+}
+
 if (!check || check === "keyed") {
   for (const project of [rows => rows, rows => Array.from(rows)]) {
     let mounts = 0;

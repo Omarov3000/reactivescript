@@ -1,3 +1,4 @@
+import { componentValue, ComponentValue, missingContext } from "./component-values.ts";
 import { readSnapshot } from "./store-snapshot.ts";
 // The runtime the compiled modules call (`__rt`). Thin wrappers over solid-js 2.0 that carry the lowering
 // decisions the oracle established (ref/oracle/lower.ts): structured sources behind a signal slot (ST-1, ST-2a),
@@ -309,6 +310,7 @@ export function createApp(opts: { api?: Record<string, (...a: any[]) => unknown>
 
     // ---- modules (09 MO-1): a dependency's factory runs once per app; its exports are shared by every importer ----
     module(key: unknown, factory: (rt: unknown) => Record<string, unknown>) { let m = modules.get(key); if (!m) { m = factory(app); modules.set(key, m); } return m; },
+    componentValue, ComponentValue,
     // ---- context (RG-7) ----
     owner: () => getOwner(),
     /** `context x: T = d` (RG-7): the declaration is the identity; `d`, if any, is evaluated once, owned where it is declared. */
@@ -316,17 +318,18 @@ export function createApp(opts: { api?: Record<string, (...a: any[]) => unknown>
      *  evaluated once, owned where it is declared — created now, so it takes its id there on both sides (SV-3). */
     context(name: string, dflt: (() => unknown) | null): Ctx { return { name, ctx: createContext<Entry | undefined>(NO_PROVISION, name), dflt, owner: getOwner(), dv: dflt ? { get: createMemo(dflt as any) as Acc } : null }; },
     provide(c: Ctx, e: Entry) { setContext(c.ctx, e); },
-    use(c: Ctx, owner: ReturnType<typeof getOwner>): Entry {
+    use(c: Ctx, owner: ReturnType<typeof getOwner>, component?: string): Entry {
       const e = getContext(c.ctx, owner ?? undefined); if (e && e !== NO_PROVISION) return e;
       if (c.dv) return c.dv;
-      throw new Error(`RG-7b: no provision for ${c.name}`);
+      throw missingContext(c.name, component);
     },
-    useGet(c: Ctx, owner: ReturnType<typeof getOwner>) { const e = app.use(c, owner); return e.get ? e.get() : e.value; },
+    useGet(c: Ctx, owner: ReturnType<typeof getOwner>, component?: string) { const e = app.use(c, owner, component); return e.get ? e.get() : e.value; },
     runWithOwner,
 
     // ---- reads ----
     /** An imperative read sees σ (H-10): a pending value is a value; a snapshot of an error throws it (R-f-7). */
-    snapshot(get: Acc) { try { return untrack(() => readSnapshot(get())); } catch (e) { if (e instanceof NotReadyError) return PENDING_MARK; throw e; } },
+    read(get: Acc) { try { return untrack(get); } catch (e) { if (e instanceof NotReadyError) return PENDING_MARK; throw e; } },
+    snapshot(get: Acc) { return app.read(() => readSnapshot(get())); },
     // ---- failures (R-f) ----
     errorClass, isA, PANIC, catchMemo: catchAcc, tryCatch, catchRead,
     throw: (e: unknown): never => { throw e; },
