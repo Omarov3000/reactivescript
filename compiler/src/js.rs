@@ -7,11 +7,12 @@
 pub enum E {
     Id(String),
     Str(String),
+    Regex(String, String),
     Num(f64),
     Bool(bool),
     Null,
     /// `f(args)`; an argument may be `E::Spread`
-    Call(Box<E>, Vec<E>),
+    Call(Box<E>, Vec<E>, bool),
     /// `o.p`, `o?.p`
     Member(Box<E>, String, bool),
     /// `o[i]`, `o?.[i]`
@@ -48,6 +49,7 @@ pub enum P {
 pub enum Key {
     Ident(String),
     Str(String),
+    Computed(Box<E>),
 }
 
 #[derive(Debug, Clone)]
@@ -134,7 +136,7 @@ pub fn undef() -> E {
     id("undefined")
 }
 pub fn call(f: E, args: Vec<E>) -> E {
-    E::Call(Box::new(f), args)
+    E::Call(Box::new(f), args, false)
 }
 /// `o.p`
 pub fn dot(o: E, p: &str) -> E {
@@ -183,6 +185,7 @@ pub fn lit(l: &crate::ast::Lit) -> E {
         Lit::Num(n) if n.is_finite() => E::Num(*n),
         Lit::Num(_) => E::Null,
         Lit::Str(s) => str(s.clone()),
+        Lit::Regex { pattern, flags } => E::Regex(pattern.clone(), flags.clone()),
     }
 }
 pub fn strs(xs: &[String]) -> E {

@@ -11,6 +11,7 @@ pub enum Lit {
     Bool(bool),
     Num(f64),
     Str(String),
+    Regex { pattern: String, flags: String },
 }
 
 #[derive(serde::Serialize, Debug, Clone)]
@@ -22,6 +23,7 @@ pub enum TplPart {
 #[derive(serde::Serialize, Debug, Clone)]
 pub enum Field {
     Kv { key: String, v: Expr },
+    Computed { key: Expr, v: Expr },
     Spread(Expr),
 }
 
@@ -70,6 +72,7 @@ pub enum ExprKind {
     Id(String),
     Bin { op: String, l: Box<Expr>, r: Box<Expr> },
     Un { op: String, e: Box<Expr> },
+    Cast { e: Box<Expr>, ty: String },
     Pre { name: String, init: Option<Box<Expr>> },
     Peek(Box<Expr>),
     /// R-1, R-7; `stream`: `await*` (ST-6b)
@@ -80,7 +83,7 @@ pub enum ExprKind {
     Tpl(Vec<TplPart>),
     Member { o: Box<Expr>, p: String, opt: bool },
     Index { o: Box<Expr>, i: Box<Expr>, opt: bool },
-    Call { f: Box<Expr>, args: Vec<Expr> },
+    Call { f: Box<Expr>, args: Vec<Expr>, opt: bool, types: Option<String> },
     Arr(Vec<Expr>),
     Rec(Vec<Field>),
     /// `stmts`: a statement-bodied arrow (imperative scope, 07 §5)
@@ -395,6 +398,7 @@ pub fn lit_json(l: &Lit) -> Option<Value> {
         Lit::Bool(b) => Some(Value::Bool(*b)),
         Lit::Num(n) => Some(num_json(*n)),
         Lit::Str(x) => Some(Value::String(x.clone())),
+        Lit::Regex { pattern, flags } => Some(json!({ "pattern": pattern, "flags": flags })),
     }
 }
 pub fn num_json(n: f64) -> Value {
@@ -408,6 +412,7 @@ impl Expr {
             ExprKind::Id(_) => "id",
             ExprKind::Bin { .. } => "bin",
             ExprKind::Un { .. } => "un",
+            ExprKind::Cast { .. } => "cast",
             ExprKind::Pre { .. } => "pre",
             ExprKind::Peek(_) => "peek",
             ExprKind::Await { .. } => "await",
@@ -440,6 +445,7 @@ impl Expr {
             ExprKind::Id(n) => obj(vec![("k", k), ("name", s(n))]),
             ExprKind::Bin { op, l, r } => obj(vec![("k", k), ("op", s(op)), ("l", b(l)), ("r", b(r))]),
             ExprKind::Un { op, e } => obj(vec![("k", k), ("op", s(op)), ("e", b(e))]),
+            ExprKind::Cast { e, ty } => obj(vec![("k", k), ("e", b(e)), ("ty", s(ty))]),
             ExprKind::Pre { name, init } => obj(vec![("k", k), ("name", s(name)), ("init", ob(init))]),
             ExprKind::Peek(e) | ExprKind::Latest(e) | ExprKind::Pending(e) | ExprKind::Spread(e) | ExprKind::Throw(e) => obj(vec![("k", k), ("e", b(e))]),
             ExprKind::Omit { e, keys } => obj(vec![("k", k), ("e", b(e)), ("keys", Some(strs(keys)))]),
@@ -451,7 +457,7 @@ impl Expr {
             ]),
             ExprKind::Member { o, p, opt } => obj(vec![("k", k), ("o", b(o)), ("p", s(p)), ("opt", flag(*opt))]),
             ExprKind::Index { o, i, opt } => obj(vec![("k", k), ("o", b(o)), ("i", b(i)), ("opt", flag(*opt))]),
-            ExprKind::Call { f, args } => obj(vec![("k", k), ("f", b(f)), ("args", Some(Value::Array(args.iter().map(|a| a.to_json()).collect())))]),
+            ExprKind::Call { f, args, opt, types } => obj(vec![("k", k), ("f", b(f)), ("args", Some(Value::Array(args.iter().map(|a| a.to_json()).collect()))), ("opt", flag(*opt)), ("types", types.as_ref().map(|ty| Value::String(ty.clone())))]),
             ExprKind::Arr(items) => obj(vec![("k", k), ("items", Some(Value::Array(items.iter().map(|a| a.to_json()).collect())))]),
             ExprKind::Rec(fields) => obj(vec![
                 ("k", k),
@@ -462,6 +468,7 @@ impl Expr {
                             .iter()
                             .map(|f| match f {
                                 Field::Kv { key, v } => obj(vec![("key", s(key)), ("v", Some(v.to_json()))]),
+                                Field::Computed { key, v } => obj(vec![("computed", Some(key.to_json())), ("v", Some(v.to_json()))]),
                                 Field::Spread(e) => obj(vec![("spread", Some(e.to_json()))]),
                             })
                             .collect(),

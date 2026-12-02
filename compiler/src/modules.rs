@@ -86,10 +86,8 @@ pub(crate) trait ModuleParser {
 struct Uncached;
 impl ModuleParser for Uncached {}
 
-/// MO-10c: the file a package import resolves to, as a bundler finds it — `node_modules` up from the importer, the
-/// package's `exports` (a subpath, then the first of its conditions that a Solid build sets, in the package's order; `*`
-/// patterns), else `module` or `main`. Its declaration is beside it: the same name, `.d.rx`.
-pub fn package_declaration(from_file: &str, spec: &str, read: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+/// MO-6a, MO-10c: the package's exported file, using the Solid build's conditions.
+fn package_entry(from_file: &str, spec: &str, read: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     use serde_json::Value;
     const CONDITIONS: [&str; 4] = ["solid", "browser", "import", "default"];
     let seg: Vec<&str> = spec.split('/').collect();
@@ -129,15 +127,15 @@ pub fn package_declaration(from_file: &str, spec: &str, read: &dyn Fn(&str) -> O
                     None => (sub == ".").then(|| pick(ex)).flatten(),
                     Some(m) => match m.get(&sub) {
                         Some(v) => pick(v),
-                        None => m.iter().find_map(|(k, v)| {
+                        None => m.iter().filter_map(|(k, v)| {
                             let star = k.find('*')?;
                             let (pre, post) = (&k[..star], &k[star + 1..]);
-                            if sub.starts_with(pre) && sub.ends_with(post) && sub.len() >= pre.len() + post.len() {
-                                Some(pick(v).map(|t| t.replace('*', &sub[pre.len()..sub.len() - post.len()])))
-                            } else {
-                                None
-                            }
-                        }).flatten(),
+                            sub.starts_with(pre).then_some(())?;
+                            sub.ends_with(post).then_some(())?;
+                            (sub.len() >= pre.len() + post.len()).then_some(())?;
+                            Some((pre.len(), k.len(), post.len(), v))
+                        }).max_by_key(|(prefix, pattern, _, _)| (*prefix, *pattern))
+                            .and_then(|(prefix, _, suffix, value)| pick(value).map(|target| target.replace('*', &sub[prefix..sub.len() - suffix]))),
                     },
                 }
             }
@@ -150,13 +148,21 @@ pub fn package_declaration(from_file: &str, spec: &str, read: &dyn Fn(&str) -> O
             }
         };
         let target = target?;
-        let file = join_path(&format!("{root}/package.json"), &target);
-        let stem = PKG_EXT.replace(&file, "").to_string();
-        return Some(stem + ".d.rx");
+        return Some(join_path(&format!("{root}/package.json"), &target));
     }
     None
 }
 static PKG_EXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\.(m?js|cjs|jsx|ts|tsx)$").unwrap());
+
+/// Native workspace links point at the same module a bundler sees by its real path.
+/// A source map supplied by the editor or WASM can contain a purely virtual path.
+fn package_rx_path(path: String) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(real) = std::fs::canonicalize(&path).ok().and_then(|path| path.into_os_string().into_string().ok()) {
+        return real;
+    }
+    path
+}
 
 fn replace_js_ext(from: &str) -> String {
     for ext in [".mjs", ".js", ".ts"] {
@@ -183,11 +189,17 @@ impl Loader<'_> {
         self.state.insert(path.to_string(), State::Busy);
         for d in p.decls.iter_mut() {
             let Decl::Import { from, line, resolved, declared, declared_errors, declared_pure, declared_side, .. } = d else { continue };
-            // MO-10c: a package's declaration, beside the file it resolves to
-            let pkg_dts = if !is_rx(from) && !from.starts_with('.') && !from.starts_with('/') { package_declaration(path, from, &*self.read) } else { None };
-            if !is_rx(from) && (from.starts_with('.') || pkg_dts.is_some()) {
+            let bare = !from.starts_with('.') && !from.starts_with('/');
+            let pkg = if bare { package_entry(path, from, &*self.read) } else { None };
+            let rx_target = if bare {
+                pkg.as_deref().filter(|target| is_rx(target)).map(|target| package_rx_path(target.to_owned()))
+            } else {
+                is_rx(from).then(|| join_path(path, from))
+            };
+            if rx_target.is_none() && !is_rx(from) && (from.starts_with('.') || pkg.is_some()) {
                 // MO-8: a JS module with a declaration file beside it
-                let dts = pkg_dts.unwrap_or_else(|| join_path(path, &(replace_js_ext(from) + ".d.rx")));
+                let dts = pkg.map(|file| format!("{}.d.rx", PKG_EXT.replace(&file, "")))
+                    .unwrap_or_else(|| join_path(path, &(replace_js_ext(from) + ".d.rx")));
                 if !self.declarations.contains_key(&dts) {
                     if let Some(src) = (self.read)(&dts) {
                         let ds = self.parser.declaration(&dts, &src).map_err(|e| ParseError(format!("{}: {}", dts, e.0), e.1, Some(dts.clone()), e.3))?;
@@ -202,10 +214,12 @@ impl Loader<'_> {
                 }
                 continue;
             }
-            if !is_rx(from) {
+            let Some(to) = rx_target else {
+                if is_rx(from) {
+                    self.diags.push(Diagnostic { code: "MODULE_NOT_FOUND".into(), rule: "MO-6".into(), line: *line as i64, file: Some(path.to_string()), msg: format!("no exported ReactiveScript module {} (from {})", from, path) });
+                }
                 continue;
-            }
-            let to = join_path(path, from);
+            };
             *resolved = Some(to.clone());
             if self.state.get(&to) == Some(&State::Busy) {
                 let mut chain: Vec<String> = stack.to_vec();

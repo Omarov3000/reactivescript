@@ -4,17 +4,24 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import vite from "../vite.mjs";
 
-const { app, createSession, parse } = createRequire(import.meta.url)("../index.js");
+const { analyze, app, createSession, parse } = createRequire(import.meta.url)("../index.js");
 const program = JSON.parse(parse("source count := 1", "sample.rx"));
 assert.equal(program.decls.length, 1);
 const declarations = JSON.parse(parse("export fn greet(name: string): string", "sample.d.rx"));
 assert.equal(declarations[0].Fn.name, "greet");
 assert.throws(() => parse("source :=", "broken.rx"), /broken\.rx/);
 console.log("✓ parse exports the program and declaration syntax trees");
+const declarationFile = path.resolve("library.d.rx");
+const declarationSource = "export pure fn get(ref key: string): ref number\n";
+assert.deepEqual(JSON.parse(analyze(declarationFile, declarationSource, "")).diagnostics, []);
+const invalidDeclaration = JSON.parse(analyze(declarationFile, "export pure fn get(", ""));
+assert.equal(invalidDeclaration.diagnostics[0].code, "PARSE");
+assert.equal(invalidDeclaration.diagnostics[0].file, declarationFile);
+console.log("✓ standalone analysis uses the declaration grammar");
 
 const examples = fileURLToPath(new URL("../../examples/", import.meta.url));
 let fail = 0;
@@ -34,9 +41,39 @@ if (!bad.error) { fail++; console.log("✗ a missing entry is not an error"); } 
 // a relative JS import is the app's own file (MO-8): it stays an ES import, no package.json `#imports` needed; `./api`
 // stays the injected API (CP-4)
 const dir = mkdtempSync(path.join(tmpdir(), "rx-import-"));
+const library = path.join(dir, "node_modules/@fixture/ui");
+mkdirSync(path.join(library, "src"), { recursive: true });
+writeFileSync(path.join(library, "package.json"), JSON.stringify({
+  exports: { "./icon": "./src/icon.rx", "./components/*.rx": { solid: "./src/*.rx" } },
+}));
+writeFileSync(path.join(library, "src/icon.rx"), 'export component Icon() { <span>icon</span> }');
+const packageFile = path.join(dir, "package-import.rx");
+const packageSource = [
+  'import { Icon } from "@fixture/ui/components/icon.rx"',
+  'import { Icon as Alias } from "@fixture/ui/icon"',
+  'export default component App() { <Icon /><Alias /> }',
+].join("\n");
+writeFileSync(packageFile, packageSource);
+const packaged = JSON.parse(app(packageFile, "dom", null, true));
+assert.ok(!packaged.error && !packaged.diagnostics, JSON.stringify(packaged));
+assert.equal(Object.keys(packaged.modules).length, 2);
+assert.deepEqual(JSON.parse(analyze(packageFile, packageSource, "")).diagnostics, []);
+const packageFrontend = vite();
+const packageOptions = {
+  id: packageFile, moduleId: packageFile, ssr: false, root: dir,
+  solid: { generate: "dom", hydratable: false }, addWatchFile() {},
+};
+const packageCode = packageFrontend.compile(packageSource, packageOptions).code;
+const packageDep = packageCode.match(/from "([^"]+\/icon\.rx)\?rx-dep"/)?.[1];
+assert.ok(packageDep, packageCode);
+const depPath = path.resolve(dir, packageDep);
+const dependency = packageFrontend.compile("", { ...packageOptions, id: depPath, moduleId: depPath + "?rx-dep" });
+assert.match(dependency.code, /export default function module/);
+console.log("✓ package exports resolve ReactiveScript modules for compilation and analysis");
+
 writeFileSync(path.join(dir, "keyed.rx"), [
   'export default component App() {',
-  '  source original := [{ id: 1, title: "before" }]',
+  '  source original key id := [{ id: 1, title: "before" }]',
   '  rows key id = original',
   '  for row in rows { <p>{row.title}</p> }',
   '}',
@@ -44,6 +81,7 @@ writeFileSync(path.join(dir, "keyed.rx"), [
 const keyed = JSON.parse(app(path.join(dir, "keyed.rx"), "dom", null, true));
 assert.ok(!keyed.error && !keyed.diagnostics, JSON.stringify(keyed));
 const keyedCode = Object.values(keyed.modules).map(m => m.code).join("\n");
+assert.match(keyedCode, /source\("original",[\s\S]+?false, "id"\)/);
 assert.match(keyedCode, /keyed:\s*[^=]+=>[^,\n]+\.id/);
 assert.match(keyedCode, /v\$row\(\)\??\.title/);
 console.log("✓ keyed collections lower to For with key and row accessor");
@@ -106,6 +144,45 @@ export default component App() {
 }
 `);
 assert.match(JSON.stringify(expressionCall), /COMPONENT_AS_VALUE/);
+const globals = compileFixture("global-values", `
+export default component App() {
+  count = Object.keys({}).length + Math.min(1, 2) + Number("1")
+  ready = Promise.resolve(count)
+  action inspect() {
+    log(window, document, navigator, location, localStorage, sessionStorage)
+    log(setTimeout, clearTimeout, setInterval, clearInterval)
+    log(requestAnimationFrame, cancelAnimationFrame, queueMicrotask)
+    log(Date.now(), performance.now(), Math.random(), crypto, structuredClone({}))
+  }
+  effect (count) { log(Date.now()) }
+  <button onClick={() => log(window, Math.random())}>{Array.isArray([])}{JSON.stringify([])}{String(Boolean(count))}{Symbol.keyFor(Symbol.for("test"))}</button>
+}
+`);
+assert.ok(!globals.error && !globals.diagnostics, JSON.stringify(globals));
+const unboundGlobals = compileFixture("unbound-global-values", `
+export default component App() {
+  clock = Date.now()
+  host = window.location
+  random = Math.random()
+  indexed = Math["random"]()
+  effect (performance.now()) { log($0) }
+  <button onClick={location.hash ? undefined : () => log(1)}>{HTMLInputElement}</button>
+}
+`);
+for (const name of ["Date", "window", "Math.random", "performance", "location"]) {
+  const found = unboundGlobals.diagnostics.filter(d => d.msg.startsWith(name + " "));
+  assert.equal(found.length, name === "Math.random" ? 2 : 1);
+  for (const diagnostic of found) {
+    assert.equal(diagnostic.code, "UNBOUND");
+    assert.match(diagnostic.msg, /effect, action, or event-handler body/);
+  }
+}
+const domType = compileFixture("dom-type", `
+export type Input = HTMLInputElement
+export default component App() { <input /> }
+`);
+assert.ok(!domType.error && !domType.diagnostics, JSON.stringify(domType));
+console.log("✓ SV-7a globals respect reactive and event-body scope and DOM type names remain legal");
 const staticContext = compileFixture("static-context", `
 context label: string
 component Card() {
@@ -130,6 +207,17 @@ assert.match(namedModule.code, /export const Root = app => props => app\.module\
 console.log("✓ Vite named component imports forward their props");
 
 writeFileSync(path.join(dir, "util.js"), "export const greet = n => `hi ${n}`;\n");
+const universalFile = path.join(dir, "universal-counter.rx");
+writeFileSync(universalFile, `
+export default component Counter() {
+  source count := 0
+  <text>{count} × 2 = {count * 2}</text>
+}
+`);
+const universal = JSON.parse(app(universalFile, "universal", "./host.mjs", true));
+assert.ok(!universal.error && !universal.diagnostics, JSON.stringify(universal));
+assert.match(Object.values(universal.modules)[0].code, /__rt\.textRun/);
+console.log("✓ universal text-only children lower as a scalar text run");
 writeFileSync(path.join(dir, "main.rx"), [
   'import pure { greet } from "./util.js"',
   'import { save } from "./api"',
@@ -143,4 +231,6 @@ const code = Object.values(rel.modules ?? {}).map(m => m.code).join("\n");
 const relOk = !rel.error && !rel.diagnostics && /from "\.\/util\.js"/.test(code) && !/from "\.\/api"/.test(code);
 if (!relOk) fail++;
 console.log(`${relOk ? "✓" : "✗"} a relative JS import stays an ES import${relOk ? "" : `: ${JSON.stringify(rel).slice(0, 300)}`}`);
+await import("./expressions.mjs");
+await import("./events.mjs");
 process.exit(fail ? 1 : 0);

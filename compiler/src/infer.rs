@@ -312,7 +312,7 @@ impl<'o> Walker<'o> {
         }
         match &x.k {
             ExprKind::Fn { .. } | ExprKind::ServerFn { .. } | ExprKind::Draft { .. } | ExprKind::Pending(_) | ExprKind::Latest(_) | ExprKind::Lit(_) | ExprKind::Pre { .. } | ExprKind::Peek(_) | ExprKind::StyleMap { .. } => {}
-            ExprKind::Call { f, args } => {
+            ExprKind::Call { f, args, .. } => {
                 let c = called_closure(x, local);
                 if !self.action && c.is_none() && self.joins.is_none() {
                     if let ExprKind::Id(n) = &f.k {
@@ -347,7 +347,7 @@ impl<'o> Walker<'o> {
                 self.read(l, st, sh, local, depth);
                 self.read(r, st, sh, local, depth);
             }
-            ExprKind::Un { e, .. } | ExprKind::Spread(e) | ExprKind::Omit { e, .. } | ExprKind::Throw(e) => self.read(e, st, sh, local, depth),
+            ExprKind::Un { e, .. } | ExprKind::Cast { e, .. } | ExprKind::Spread(e) | ExprKind::Omit { e, .. } | ExprKind::Throw(e) => self.read(e, st, sh, local, depth),
             ExprKind::Await { e, init, .. } => {
                 self.read(e, st, sh, local, depth);
                 if let Some(i) = init {
@@ -376,6 +376,7 @@ impl<'o> Walker<'o> {
                     match f {
                         Field::Kv { v, .. } => self.read(v, st, sh, local, depth),
                         Field::Spread(e) => self.read(e, st, sh, local, depth),
+                        Field::Computed { key, v } => { self.read(key, st, sh, local, depth); self.read(v, st, sh, local, depth); }
                     }
                 }
             }
@@ -428,7 +429,7 @@ impl<'o> Walker<'o> {
         match &x.k {
             ExprKind::Fn { .. } | ExprKind::ServerFn { .. } | ExprKind::Draft { .. } | ExprKind::Pending(_) | ExprKind::Latest(_) | ExprKind::Lit(_) | ExprKind::Pre { .. } | ExprKind::Peek(_) | ExprKind::StyleMap { .. } | ExprKind::Await { .. } => {}
             ExprKind::Id(_) | ExprKind::Use(_) | ExprKind::Member { .. } | ExprKind::Index { .. } => {}
-            ExprKind::Call { f, args } => {
+            ExprKind::Call { f, args, .. } => {
                 self.deps(f, st, sh, out);
                 for a in args {
                     self.deps(a, st, sh, out);
@@ -438,7 +439,7 @@ impl<'o> Walker<'o> {
                 self.deps(l, st, sh, out);
                 self.deps(r, st, sh, out);
             }
-            ExprKind::Un { e, .. } | ExprKind::Spread(e) | ExprKind::Omit { e, .. } | ExprKind::Throw(e) => self.deps(e, st, sh, out),
+            ExprKind::Un { e, .. } | ExprKind::Cast { e, .. } | ExprKind::Spread(e) | ExprKind::Omit { e, .. } | ExprKind::Throw(e) => self.deps(e, st, sh, out),
             ExprKind::If { c, t, f } => {
                 self.deps(c, st, sh, out);
                 self.deps(t, st, sh, out);
@@ -461,6 +462,7 @@ impl<'o> Walker<'o> {
                     match f {
                         Field::Kv { v, .. } => self.deps(v, st, sh, out),
                         Field::Spread(e) => self.deps(e, st, sh, out),
+                        Field::Computed { key, v } => { self.deps(key, st, sh, out); self.deps(v, st, sh, out); }
                     }
                 }
             }

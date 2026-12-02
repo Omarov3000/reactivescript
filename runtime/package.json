@@ -38,6 +38,10 @@
     "./server": {
       "types": "./dist/server.d.ts",
       "default": "./dist/server.js"
+    },
+    "./universal": {
+      "types": "./dist/universal.d.ts",
+      "default": "./dist/universal.js"
     }
   },
   "files": [

@@ -195,7 +195,9 @@ attributes are equations, children are readers, components are applied as
 ## 5. Imperative scope (02 SC-2, 06 AC)
 
 Imperative scope is: an `effect`'s apply block, an `action` body, and any
-arrow function written in imperative scope or as an element's event handler.
+arrow function written in imperative scope or as an element's event handler. A native event attribute that selects
+its handler with an expression uses the current value at dispatch time.
+An absent handler leaves the event unhandled.
 
 ```rx
 <button onClick={() => { count := count + 1 }}>+</button>

@@ -120,7 +120,9 @@ export component Save(props: { v: unrendered action go catches(nothing) })
 ## MO-6 — Names
 
 - **MO-6a.** Importing a name a module does not export is `NOT_EXPORTED`;
-  an `.rx` path that does not resolve is `MODULE_NOT_FOUND`.
+  an `.rx` path that does not resolve is `MODULE_NOT_FOUND`. A package
+  specifier resolves through the package's exports (MO-10c). When the
+  exported target is `.rx`, it is a ReactiveScript module.
 - **MO-6b (Lexical across modules).** An imported component, `fn` or
   action resolves names where it was declared, never where it is applied
   (RG-7a). `ui.rx`'s `Badge` calls `initials` from `store.rx`, which

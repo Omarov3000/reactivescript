@@ -1,3 +1,6 @@
+import { event } from "./event-handlers.ts";
+import { pureMath } from "./js-globals.ts";
+import { assignDraft, pathWrite } from "./store-write.ts";
 import { componentValue, ComponentValue, missingContext } from "./component-values.ts";
 import { readSnapshot } from "./store-snapshot.ts";
 // The runtime the compiled modules call (`__rt`). Thin wrappers over solid-js 2.0 that carry the lowering
@@ -181,12 +184,12 @@ export function createApp(opts: { api?: Record<string, (...a: any[]) => unknown>
     /** `source x := e`: atomic → a signal; structured → a store behind a signal slot, so the root can be replaced (ST-1, ST-2a). */
     /** With a guess written to it (AC-3), the writable is the truth and an optimistic layer derives from it: plain writes
      *  go to the truth, guesses to the layer, and each guess ends when its action's hold commits, showing the truth then. */
-    source(name: string, init: unknown, guessed = false): [Acc, Writer] {
+    source(name: string, init: unknown, guessed = false, key?: string): [Acc, Writer] {
       if (typeof init === "object" && init !== null) {
         const [store, setStore] = createStore(init as any, namedOptions(name)); const [get, set] = createSignal<unknown>(store, namedOptions(name));
         const w: Writer = {
           set: v => { if (typeof v === "function") { setStore(v as any); set(store); } else if (typeof v === "object" && v !== null) { setStore(() => v as any); set(store); } else set(v); },
-          path: pathWrite(setStore),
+          path: pathWrite(setStore, key),
           guess: () => { throw new Error("a guess on a := source that the compiler did not mark as guessed"); },
         };
         if (guessed) {                                                    // createOptimisticStore(() => truth) over createStore(v)
@@ -214,7 +217,7 @@ export function createApp(opts: { api?: Record<string, (...a: any[]) => unknown>
         const tacc = () => truth; storeAccs.add(tacc);
         const [view, setView] = (createOptimisticStore as any)(() => truth, seed(), namedOptions(name, key ? { key } : undefined));
         const get = () => view; storeAccs.add(get); truthOf.set(get, tacc);   // AC-4: `refresh x` re-asks the truth
-        return [get, { set: v => setTruth((d: any) => typeof v === "function" ? (v as (x: unknown) => unknown)(d) : v), path: pathWrite(setTruth), guess: guessInto(setView) }];
+        return [get, { set: v => setTruth((d: any) => typeof v === "function" ? (v as (x: unknown) => unknown)(d) : v), path: pathWrite(setTruth, key), guess: guessInto(setView) }];
       }
       if (mode.optimistic && mode.structured) {                        // AC-3 path targets: createOptimisticStore(fn, seed) — the derive writes its draft; the setter guesses per key
         const [store, setStore] = (createOptimisticStore as any)(derive, seed(), namedOptions(name, key ? { key } : undefined));
@@ -236,7 +239,7 @@ export function createApp(opts: { api?: Record<string, (...a: any[]) => unknown>
       if (mode.structured) {
         const [store, setStore] = (createStore as any)(async (draft: Record<string, unknown>) => { const r = fn(draft); const v = r instanceof Flight ? await r.first : await r; if (v && typeof v === "object") { for (const k of Object.keys(draft)) if (!(k in (v as object))) delete draft[k]; Object.assign(draft, v); } }, {});
         const get = () => store; storeAccs.add(get);
-        return [get, { set: () => { throw new Error("a root write to a derived store is not lowered yet"); }, path: (keys, v) => setStore((d: any) => { let o = d; for (const k of keys.slice(0, -1)) o = o[k]; o[keys[keys.length - 1]] = v; }), guess: () => { throw new Error("optimistic over a structured question source is not lowered yet"); } }];
+        return [get, { set: () => { throw new Error("a root write to a derived store is not lowered yet"); }, path: pathWrite(setStore, key), guess: () => { throw new Error("optimistic over a structured question source is not lowered yet"); } }];
       }
       const [get, set] = createSignal(fn as any, namedOptions(name, opts) as any);
       return [get, { set: set as any, path: () => { throw new Error("a path write to an atomic source"); }, guess: () => { throw new Error("GUESS_NO_QUESTION"); } }];
@@ -336,6 +339,8 @@ export function createApp(opts: { api?: Record<string, (...a: any[]) => unknown>
     eq: (a: unknown, b: unknown) => raw(a) === raw(b),
     untrack, omit, latest: (f: () => unknown) => latest(() => latestWhole(f())), isPending: (f: () => unknown) => isPending(() => readWhole(f())),
     fmt,
+    pureMath,
+    event,
 
     // ---- views: compiled JSX (compile/jsx.ts) calls the renderer; these are the two helpers it calls on __rt ----
     /** `{e}`: a view is inserted as it is; any other value is formatted (the frame's text). */
@@ -358,8 +363,6 @@ export function createApp(opts: { api?: Record<string, (...a: any[]) => unknown>
 }
 export type App = ReturnType<typeof createApp>;
 
-/** A path write `x.a.b := v` as a store setter's mutation. */
-const pathWrite = (setStore: (f: (d: any) => unknown) => void) => (keys: (string | number)[], v: unknown) => setStore((d: any) => { let o = d; for (const k of keys.slice(0, -1)) o = o[k]; o[keys[keys.length - 1]] = v; });
 /** A guess through an optimistic store's setter: per key, or whole — a whole guess is the setter's return, which Solid
  *  diffs shallowly against the view as guesses. */
 const guessInto = (setStore: (f: (d: any) => unknown) => void) => (v: unknown, keys: (string | number)[] = []) => setStore((d: any) => { if (keys.length === 0) return typeof v === "function" ? (v as (x: unknown) => unknown)(d) : v; let o = d; for (const k of keys.slice(0, -1)) o = o[k]; const last = keys[keys.length - 1]; o[last] = typeof v === "function" ? (v as (x: unknown) => unknown)(o[last]) : v; });
@@ -371,11 +374,4 @@ function landDraft(draft: any, v: unknown, key: string | undefined): unknown {
   if (key && v && typeof v === "object") return v;
   assignDraft(draft, v);
   return undefined;
-}
-/** A store draft becomes `v`: keys `v` lacks are removed, the rest assigned (an array's length follows). */
-function assignDraft(draft: any, v: unknown) {
-  if (!v || typeof v !== "object") return;
-  if (Array.isArray(draft) && Array.isArray(v)) { draft.length = v.length; v.forEach((x, i) => { draft[i] = x; }); return; }
-  for (const k of Object.keys(draft)) if (!(k in (v as object))) delete draft[k];
-  Object.assign(draft, v);
 }

@@ -774,7 +774,7 @@ fn expand_pattern(pat: &Pat, base: Expr, out: &mut Vec<(String, Expr, usize, Spa
             }
             if let Some(r) = rest {
                 let f = syn(ExprKind::Member { o: Box::new(base.clone()), p: "slice".into(), opt: false });
-                expand_pattern(r, syn(ExprKind::Call { f: Box::new(f), args: vec![syn(ExprKind::Lit(Lit::Num(items.len() as f64)))] }), out, snap);
+                expand_pattern(r, syn(ExprKind::Call { f: Box::new(f), args: vec![syn(ExprKind::Lit(Lit::Num(items.len() as f64)))], opt: false, types: None }), out, snap);
             }
         }
     }
@@ -1553,7 +1553,9 @@ fn parse_expr_no_catch(c: &mut Cursor) -> R<Expr> {
     if c.starts_with(":=") {
         return c.fail("W-2: write in reactive scope (no statement position)");
     }
-    if c.peek() == '?' && c.peek_at(1) != '.' {
+    let after_cond = c.i;
+    c.ws(true);
+    if c.peek() == '?' && !matches!(c.peek_at(1), '.' | '?') {
         c.bump();
         c.ws(true);
         let t = parse_expr_no_catch(c)?;
@@ -1563,10 +1565,11 @@ fn parse_expr_no_catch(c: &mut Cursor) -> R<Expr> {
         let f = parse_expr_no_catch(c)?;
         return Ok(ex(cond.span.start as usize, ExprKind::If { c: Box::new(cond), t: Box::new(t), f: Box::new(f) }, c));
     }
+    c.i = after_cond;
     Ok(cond)
 }
 
-const LEVELS: &[&[&str]] = &[&["??"], &["||"], &["&&"], &["===", "!==", "==", "!="], &["<=", ">=", "<", ">"], &["+", "-"], &["*", "/", "%"]];
+const LEVELS: &[&[&str]] = &[&["??"], &["||"], &["&&"], &["===", "!==", "==", "!="], &["<=", ">=", "<", ">", "instanceof", "in"], &["+", "-"], &["*", "/", "%"]];
 fn parse_bin(c: &mut Cursor, lvl: usize) -> R<Expr> {
     if lvl >= LEVELS.len() {
         return parse_unary(c);
@@ -1575,7 +1578,17 @@ fn parse_bin(c: &mut Cursor, lvl: usize) -> R<Expr> {
     let start = l.span.start as usize;
     loop {
         c.ws(false);
-        let op = LEVELS[lvl].iter().find(|o| c.starts_with(o) && !(**o == "-" && c.peek_at(1) == '>'));
+        if LEVELS[lvl].contains(&"instanceof") && c.keyword("as") {
+            c.ws(true);
+            let ty = parse_assertion_type(c)?;
+            l = ex(start, ExprKind::Cast { e: Box::new(l), ty }, c);
+            continue;
+        }
+        let op = LEVELS[lvl].iter().find(|op| {
+            c.starts_with(op)
+                && (!op.as_bytes()[0].is_ascii_alphabetic() || !is_ident_char(c.peek_at(op.len())))
+                && !(**op == "-" && c.peek_at(1) == '>')
+        });
         let Some(op) = op else { return Ok(l) };
         c.i += op.len();
         c.ws(true);
@@ -1591,12 +1604,21 @@ fn parse_bin(c: &mut Cursor, lvl: usize) -> R<Expr> {
 fn parse_unary(c: &mut Cursor) -> R<Expr> {
     c.ws(true);
     let start = c.i;
-    if c.eat("!") {
-        return Ok(ex(start, ExprKind::Un { op: "!".into(), e: Box::new(parse_unary(c)?) }, c));
-    }
-    if c.peek() == '-' && c.peek_at(1) != '>' {
+    let op = if c.keyword("typeof") {
+        Some("typeof")
+    } else if c.eat("!") {
+        Some("!")
+    } else if c.peek() == '-' && !matches!(c.peek_at(1), '>' | '-') {
         c.bump();
-        return Ok(ex(start, ExprKind::Un { op: "-".into(), e: Box::new(parse_unary(c)?) }, c));
+        Some("-")
+    } else if c.peek() == '+' && c.peek_at(1) != '+' {
+        c.bump();
+        Some("+")
+    } else {
+        None
+    };
+    if let Some(op) = op {
+        return Ok(ex(start, ExprKind::Un { op: op.into(), e: Box::new(parse_unary(c)?) }, c));
     }
     if c.keyword("pre") {
         c.ws(true);
@@ -1643,50 +1665,155 @@ fn parse_unary(c: &mut Cursor) -> R<Expr> {
     }
     parse_postfix(c)
 }
+// Type arguments and assertions are preserved in the TypeScript projection and erased for JavaScript.
+fn take_type_group(c: &mut Cursor, open: char) -> bool {
+    let save = c.i;
+    if c.peek() != open {
+        return false;
+    }
+    let mut stack = Vec::new();
+    loop {
+        let ch = c.peek();
+        if c.eof() {
+            break;
+        }
+        c.bump();
+        match ch {
+            '"' | '\'' | '`' => {
+                while !c.eof() && c.peek() != ch {
+                    if c.peek() == '\\' { c.bump(); }
+                    c.bump();
+                }
+                if c.eof() { break; }
+                c.bump();
+            }
+            '(' => stack.push(')'),
+            '[' => stack.push(']'),
+            '{' => stack.push('}'),
+            '<' => stack.push('>'),
+            '=' if c.peek() == '>' => c.bump(),
+            ')' | ']' | '}' | '>' => {
+                if stack.pop() != Some(ch) { break; }
+                if stack.is_empty() { return true; }
+            }
+            _ => {}
+        }
+    }
+    c.i = save;
+    false
+}
+
+fn assertion_type_atom(c: &mut Cursor) -> R<()> {
+    while matches!(c.peek_ident().as_deref(), Some("keyof" | "typeof" | "readonly" | "unique")) {
+        c.ident();
+        c.ws(true);
+    }
+    let start = c.i;
+    let ch = c.peek();
+    if matches!(ch, '(' | '[' | '{') && take_type_group(c, ch) {
+        // A grouped, tuple or object type.
+    } else if matches!(ch, '"' | '\'' | '`') || ch.is_ascii_digit() {
+        parse_primary(c)?;
+    } else {
+        c.ident_or("type after as")?;
+        while c.eat(".") {
+            c.ident_or("qualified type name")?;
+        }
+        take_type_group(c, '<');
+    }
+    if c.i == start {
+        return c.fail("type after as");
+    }
+    while take_type_group(c, '[') {}
+    Ok(())
+}
+
+fn parse_assertion_type(c: &mut Cursor) -> R<String> {
+    let start = c.i;
+    assertion_type_atom(c)?;
+    loop {
+        let end = c.i;
+        c.ws(false);
+        if (c.peek() == '|' && c.peek_at(1) != '|') || (c.peek() == '&' && c.peek_at(1) != '&') {
+            c.bump();
+            c.ws(true);
+            assertion_type_atom(c)?;
+        } else {
+            c.i = end;
+            return Ok(c.src[start..end].to_string());
+        }
+    }
+}
+
+fn call_type_arguments(c: &mut Cursor) -> Option<String> {
+    let start = c.i;
+    if take_type_group(c, '<') {
+        let end = c.i;
+        c.ws(false);
+        if c.peek() == '(' {
+            return Some(c.src[start..end].to_string());
+        }
+        c.i = start;
+    }
+    None
+}
+
 fn parse_postfix(c: &mut Cursor) -> R<Expr> {
     let mut e = parse_primary(c)?;
     let start = e.span.start as usize;
     loop {
-        if c.eat("?.") {
-            if c.peek() == '[' {
-                c.bump();
-                c.ws(true);
-                let i = parse_expr(c)?;
-                c.ws(true);
-                c.expect("]")?;
-                e = Expr::new(ExprKind::Index { o: Box::new(e), i: Box::new(i), opt: true }, Span::new(start, c.i));
-            } else {
-                let p = c.member()?;
-                e = Expr::new(ExprKind::Member { o: Box::new(e), p, opt: true }, Span::new(start, c.i));
-            }
-        } else if c.eat(".") {
-            let p = c.member()?;
-            e = Expr::new(ExprKind::Member { o: Box::new(e), p, opt: false }, Span::new(start, c.i));
-        } else if c.peek() == '[' {
-            c.bump();
-            c.ws(true);
-            let i = parse_expr(c)?;
-            c.ws(true);
-            c.expect("]")?;
-            e = Expr::new(ExprKind::Index { o: Box::new(e), i: Box::new(i), opt: false }, Span::new(start, c.i));
-        } else if c.peek() == '(' {
-            c.bump();
+        let opt = c.eat("?.");
+        let types = call_type_arguments(c);
+        if c.eat("(") {
             c.ws(true);
             let mut args = vec![];
             while !c.starts_with(")") {
                 args.push(parse_expr(c)?);
                 c.ws(true);
-                if !c.eat(",") {
-                    break;
-                }
+                if !c.eat(",") { break; }
                 c.ws(true);
             }
             c.expect(")")?;
-            e = Expr::new(ExprKind::Call { f: Box::new(e), args }, Span::new(start, c.i));
+            e = ex(start, ExprKind::Call { f: Box::new(e), args, opt, types }, c);
+        } else if c.eat("[") {
+            c.ws(true);
+            let i = parse_expr(c)?;
+            c.ws(true);
+            c.expect("]")?;
+            e = ex(start, ExprKind::Index { o: Box::new(e), i: Box::new(i), opt }, c);
+        } else if opt || c.eat(".") {
+            let p = c.member()?;
+            e = ex(start, ExprKind::Member { o: Box::new(e), p, opt }, c);
         } else {
             return Ok(e);
         }
     }
+}
+fn parse_regexp(c: &mut Cursor, start: usize) -> R<Expr> {
+    let pattern_start = c.i;
+    let mut in_class = false;
+    while !c.eof() && !matches!(c.peek(), '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+        let ch = c.peek();
+        c.bump();
+        match ch {
+            '\\' if !matches!(c.peek(), '\n' | '\r' | '\u{2028}' | '\u{2029}') => c.bump(),
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '/' if !in_class => {
+                let pattern = c.src[pattern_start..c.i - 1].to_string();
+                let flags_start = c.i;
+                while is_ident_char(c.peek()) { c.bump(); }
+                let flags = c.src[flags_start..c.i].to_string();
+                let mut seen = HashSet::new();
+                if flags.chars().any(|flag| !"gimsuydv".contains(flag) || !seen.insert(flag)) || (seen.contains(&'u') && seen.contains(&'v')) {
+                    return c.fail("invalid regular expression flags");
+                }
+                return Ok(ex(start, ExprKind::Lit(Lit::Regex { pattern, flags }), c));
+            }
+            _ => {}
+        }
+    }
+    c.fail("unterminated regular expression")
 }
 fn parse_primary(c: &mut Cursor) -> R<Expr> {
     c.ws(true);
@@ -1718,6 +1845,9 @@ fn parse_primary(c: &mut Cursor) -> R<Expr> {
         return Ok(ex(start, ExprKind::ServerFn { params, ptypes, ret, body }, c));
     }
     let ch = c.peek();
+    if c.eat("/") {
+        return parse_regexp(c, start);
+    }
     if ch == '`' {
         c.bump();
         let mut parts = vec![];
@@ -1806,6 +1936,18 @@ fn parse_primary(c: &mut Cursor) -> R<Expr> {
                 if !c.eat(",") {
                     break;
                 }
+                c.ws(true);
+                continue;
+            }
+            if c.eat("[") {
+                let key = parse_expr(c)?;
+                c.ws(true);
+                c.expect("]")?;
+                c.ws(true);
+                c.expect(":")?;
+                fields.push(Field::Computed { key, v: parse_expr(c)? });
+                c.ws(true);
+                if !c.eat(",") { break; }
                 c.ws(true);
                 continue;
             }

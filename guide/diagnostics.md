@@ -1000,6 +1000,11 @@ export default component App() {
 The name is not declared where it is read. A component sees its declaration site, not its caller (RG-7a): pass the
 value as a prop, provide it in a context, or import it.
 
+SV-7a binds clock, randomness, and browser globals in effect, action, and event-handler bodies. For example,
+read `Date.now()` in an action or `window.matchMedia(…)` in an effect. Pure globals such as `Math.min` and
+`Object.keys` work in equations. DOM interfaces such as `HTMLInputElement` are available in type annotations.
+Import a runtime type guard from JS when you need one.
+
 ```rx before
 component Row(props) { <p>{caption}</p> }
 component List(props) {

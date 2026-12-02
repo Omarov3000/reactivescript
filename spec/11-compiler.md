@@ -102,7 +102,9 @@ record argued each way; this is the decision.
 - **CP-4a (The package).** The reactive helpers ship as a small runtime
   package over `@solidjs/signals` and `solid-js`, in a client and a server
   build — `ref/compile/rt-web.ts` and `rt-server.ts` are their reference
-  (`rt.ts` is the client's over the test renderer). Each build exports
+  (`rt.ts` is the client's over the test renderer). The universal entry
+  supplies the same client helper API over a host renderer without importing
+  the web renderer. Each build exports
   `createApp(options)`; a compiled module's default export is a function of
   the app (`main(__rt)`, or `module(__rt)` for a dependency, MO-1), so the
   helpers below are properties of `__rt`. It is `@reactivescript/runtime`

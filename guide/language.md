@@ -48,6 +48,11 @@ TypeScript's, minus assignment operators (`=`, `+=`, `++`), `this`, `function`, 
 values. Arrays and strings have their usual methods: `xs.filter(f)`, `xs.map(f)`, `xs.findIndex(f)`, `xs.some(f)`,
 `xs.length`, `s.trim()`. Added forms:
 
+JavaScript operators include `typeof`, `instanceof`, `in`, and unary `+`. Use regex literals
+such as `/\s+/u`, computed record keys such as `{ [id]: value }`, and optional calls such as
+`node?.query?.("input")`. Type assertions (`value as T`) and call type arguments (`read<T>()`)
+are kept for type checking and erased from JavaScript. A conditional's `?` may start the next line.
+
 | Form | Meaning |
 | --- | --- |
 | `await e` | the answer to `e` (in an equation: re-asked when inputs change, stale answers dropped) |
@@ -100,10 +105,14 @@ effect (count) { log($0) }   // runs after `count` changes; `$0` is its value (a
 
 - A write is `x := v`, `x.field := v`, `xs[i].done := v`, or functional `x := old => …` (applied to the slot as it
   stands at the write).
+- In a keyed source, `rows[i] := nextRow` updates the existing row when the key stays the same. Only readers of
+  changed fields run. A different key changes list membership.
 - `let`/`const` (destructuring too: `let { a, b } = pair` takes snapshots), `if`, `try`/`catch`/`finally`, `return`, `throw` work as in TypeScript (no `for`/`while` loops:
   use array methods).
-- Browser and JS globals (`console`, `document`, `window`) are not in scope. `log(…)` prints; anything else from
-  JS comes in through an import from a `.js` module.
+- `Object`, `Array`, `Math` except `random`, `JSON`, `Number`, `String`, `Boolean`, `Symbol`, and the static
+  functions of `Promise` work anywhere. Host globals such as `window`, `document`, timers, `Date`,
+  `Math.random`, `crypto`, and `structuredClone` work in effect, action, and event-handler bodies.
+  DOM interface names such as `HTMLInputElement` work in type annotations. `log(…)` prints.
 - Reading a source gives its value at the start of the run: after `x := v`, `x` still reads the old value. Keep the
   new value in a local (`let n = count + 1; count := n`).
 - `await` is a statement: `await save(x)` or `let r = await load(x)`. A handler that writes and awaits is an action,

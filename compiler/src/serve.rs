@@ -67,6 +67,15 @@ pub fn analyze(params: &Value, disk: &dyn Fn(&str) -> Option<String>) -> Value {
     let file = params["file"].as_str().unwrap_or_default().to_string();
     let overlays: HashMap<String, String> = params["overlays"].as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
     let read = |p: &str| overlays.get(p).cloned().or_else(|| disk(p));
+    if file.ends_with(".d.rx") {
+        if let Some(src) = read(&file) {
+            let diagnostics = match crate::parse::parse_declarations(&src) {
+                Ok(_) => vec![],
+                Err(error) => vec![parse_error_in(&file, &error, Some(&src))],
+            };
+            return json!({ "code": null, "mappings": [], "diagnostics": diagnostics });
+        }
+    }
     let set = match crate::modules::load_modules_recovering(&file, &read) {
         Ok(s) => s,
         Err(e) => {

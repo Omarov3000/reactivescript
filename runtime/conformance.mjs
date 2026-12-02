@@ -3,6 +3,70 @@ import { DEV, For, Loading, createMemo, createRoot, flush } from "solid-js";
 import { createApp } from "./dist/web.js";
 
 const check = process.argv[2];
+if (!check || check === "row-write") {
+  for (const changedKey of [false, true]) {
+    let listRuns = 0;
+    let fieldRuns = 0;
+    let unchangedRuns = 0;
+    const { dispose, view, write } = createRoot(dispose => {
+      const app = createApp({});
+      const [rows, write] = app.source("rows", Array.from({ length: 1_000 }, (_, id) => ({ id, value: 0, label: "same" })), false, "id");
+      const view = For({
+        get each() { listRuns++; return rows(); },
+        keyed: row => row.id,
+        children: row => ({
+          row,
+          value: createMemo(() => { fieldRuns++; return row().value; }),
+          label: createMemo(() => { unchangedRuns++; return row().label; }),
+        }),
+      });
+      return { dispose, view, write };
+    });
+    try {
+      const before = view()[500];
+      assert.equal(before.value(), 0);
+      assert.equal(before.label(), "same");
+      listRuns = fieldRuns = unchangedRuns = 0;
+      write.path([500], { id: changedKey ? 1001 : 500, value: 1, label: "same" });
+      flush();
+      const after = view()[500];
+      assert.equal(after.value(), 1);
+      assert.equal(after.label(), "same");
+      assert.equal(after.row().id, changedKey ? 1001 : 500);
+      if (changedKey) {
+        assert.ok(listRuns > 0, "a changed key updates list membership");
+        assert.notEqual(after, before);
+      } else {
+        assert.equal(listRuns, 0, "same-key path write must keep the list quiet");
+        assert.equal(fieldRuns, 1);
+        assert.equal(unchangedRuns, 0);
+        assert.equal(after, before);
+      }
+    } finally { dispose(); }
+  }
+  console.log("✓ keyed slot writes notify a changed field or changed membership");
+}
+
+if (!check || check === "event") {
+  const { dispose, send, enable } = createRoot(dispose => {
+    const app = createApp({});
+    const [disabled, write] = app.source("disabled", true);
+    const send = app.event(() => app.snapshot(disabled) ? undefined : function (input) {
+      assert.equal(this, receiver);
+      return input;
+    });
+    return { dispose, send, enable: () => write.set(false) };
+  });
+  const receiver = {};
+  try {
+    assert.equal(send.call(receiver, 1), undefined);
+    enable();
+    flush();
+    assert.equal(send.call(receiver, 2), 2);
+  } finally { dispose(); }
+  console.log("✓ an installed event dispatch selects the current handler");
+}
+
 if (!check || check === "foreign") {
   const { dispose, invoke, argument } = createRoot(dispose => {
     const app = createApp({});

@@ -232,7 +232,7 @@ impl<'a> Build<'a> {
         match e {
             E::Member(o, _, opt) => *opt || Self::optional_spine(o),
             E::Index(o, _, opt) => *opt || Self::optional_spine(o),
-            E::Call(f, _) => Self::optional_spine(f),
+            E::Call(f, _, opt) => *opt || Self::optional_spine(f),
             _ => false,
         }
     }
@@ -248,7 +248,7 @@ impl<'a> Build<'a> {
         match e {
             E::Member(o, p, opt) => Expression::new_static_member_expression(SPAN, self.link(o), IdentifierName::new(SPAN, self.s(p), b), *opt, b),
             E::Index(o, i, opt) => Expression::new_computed_member_expression(SPAN, self.link(o), self.expr(i), *opt, b),
-            E::Call(f, args) => Expression::new_call_expression(SPAN, self.link(f), None, self.args(args), false, b),
+            E::Call(f, args, opt) => Expression::new_call_expression(SPAN, self.link(f), None, self.args(args), *opt, b),
             _ => self.expr(e),
         }
     }
@@ -258,7 +258,7 @@ impl<'a> Build<'a> {
             let el = match e {
                 E::Member(o, p, opt) => ChainElement::new_static_member_expression(SPAN, self.link(o), IdentifierName::new(SPAN, self.s(p), b), *opt, b),
                 E::Index(o, i, opt) => ChainElement::new_computed_member_expression(SPAN, self.link(o), self.expr(i), *opt, b),
-                E::Call(f, args) => ChainElement::new_call_expression(SPAN, self.link(f), None, self.args(args), false, b),
+                E::Call(f, args, opt) => ChainElement::new_call_expression(SPAN, self.link(f), None, self.args(args), *opt, b),
                 _ => unreachable!(),
             };
             return Expression::new_chain_expression(SPAN, el, b);
@@ -266,6 +266,14 @@ impl<'a> Build<'a> {
         match e {
             E::Id(n) => Expression::new_identifier(SPAN, self.s(n), b),
             E::Str(s) => Expression::new_string_literal(SPAN, self.s(s), None, b),
+            E::Regex(pattern, flags) => {
+                let pattern = RegExpPattern { text: self.s(pattern).into(), pattern: None };
+                let flags = flags.chars().fold(RegExpFlags::empty(), |set, flag| {
+                    let bit = REGEXP_FLAGS_LIST.find(flag).unwrap();
+                    set | RegExpFlags::from_bits_retain(1 << bit)
+                });
+                Expression::new_reg_exp_literal(SPAN, RegExp { pattern, flags }, None, b)
+            }
             E::Num(n) => Expression::new_numeric_literal(SPAN, *n, None, NumberBase::Decimal, b),
             E::Bool(v) => Expression::new_boolean_literal(SPAN, *v, b),
             E::Null => Expression::new_null_literal(SPAN, b),
@@ -328,11 +336,13 @@ impl<'a> Build<'a> {
                 SPAN,
                 self.vec(props.iter().map(|p| match p {
                     Prop::Kv(k, v) => {
+                        let computed = matches!(k, Key::Computed(_));
                         let key = match k {
                             Key::Ident(n) => PropertyKey::new_static_identifier(SPAN, self.s(n), b),
                             Key::Str(s) => PropertyKey::new_string_literal(SPAN, self.s(s), None, b),
+                            Key::Computed(e) => PropertyKey::from(self.expr(e)),
                         };
-                        ObjectPropertyKind::new_object_property(SPAN, PropertyKind::Init, key, self.expr(v), false, false, false, b)
+                        ObjectPropertyKind::new_object_property(SPAN, PropertyKind::Init, key, self.expr(v), false, false, computed, b)
                     }
                     Prop::Spread(x) => ObjectPropertyKind::new_spread_property(SPAN, self.expr(x), b),
                 })),

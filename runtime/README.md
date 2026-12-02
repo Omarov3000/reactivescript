@@ -23,9 +23,18 @@ Solid is a peer: `solid-js`, `@solidjs/web` and `@solidjs/signals` (the
 runtime reads owner context from `@solidjs/signals`, which `solid-js` runs on;
 with pnpm, add it to the app).
 
-The source is the reference's runtime, `ref/compile/rt-web.ts` and
-`rt-server.ts`, the one every scenario runs on; `npm run build` transpiles it
-to `dist/` with its declarations. `npm test` checks both builds and renders
+For compiler target `universal`, import `createApp` from
+`@reactivescript/runtime/universal`. Use Solid's client build and supply the
+renderer selected by the compiler's host module. You can call that renderer
+with `main(app)` directly or pass its mount function to `createApp`.
+The universal entry has no web renderer imports. An element containing only
+text and interpolations can update one text node through the host's
+`replaceText` operation. A run containing a rendered view keeps the host's
+ordinary child reconciliation.
+
+The source is the reference's runtime under `ref/compile/`. Web and
+universal share `rt-client.ts`. `npm run build` transpiles the entry points
+to `dist/` with their declarations. `npm test` checks the entry points and renders
 a program compiled by the crate on the server build (it needs the compiler's
 Node-API build: `npm run build` in `../compiler`).
 

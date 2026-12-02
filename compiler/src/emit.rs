@@ -6,7 +6,7 @@
 
 use crate::ast::{Decl, Expr, ExprKind, Lit, Markup, MarkupKind, PathSeg, Program, Stmt, StmtKind};
 use crate::awaits::{inner_catches, is_handler, non_tail_awaits, view_readers};
-use crate::check::{children, unwrap_server, Node};
+use crate::check::{children, unwrap_server, Node, HOST_GLOBALS, PURE_GLOBALS};
 use crate::js::*;
 use crate::modules::ModuleSet;
 use crate::parse::{JsDecl, Part, Shape as FShape};
@@ -83,6 +83,8 @@ type Env = usize;
 #[derive(Clone, Default)]
 struct Ctx {
     imp: bool,
+    host: bool,
+    event: bool,
     path: bool,
     gen: bool,
     is_async: bool,
@@ -235,16 +237,17 @@ pub struct Compiled {
 /// app, the first time an importer instantiates — inside the mounted root, so its state is owned there); the entry's is
 /// `main`. `extra`: statements the program does not hold that run against it (a scenario's handler rows), for usage only.
 pub fn compile_modules(set: &ModuleSet, extra: &[Vec<Stmt>]) -> R<Compiled> {
-    compile_linked(set, extra, false)
+    compile_linked(set, extra, false, Target::Dom)
 }
 
 /// `compile_modules`, with each module importing its dependencies by their `.rx` paths (relative to the importer) when
 /// `by_source`, as a bundler resolves them, rather than as the sibling `.mjs` files `compile_modules` names.
-pub fn compile_linked(set: &ModuleSet, extra: &[Vec<Stmt>], by_source: bool) -> R<Compiled> {
+pub fn compile_linked(set: &ModuleSet, extra: &[Vec<Stmt>], by_source: bool, target: Target) -> R<Compiled> {
     let programs: Vec<&Program> = set.order.iter().map(|p| &set.programs[p]).collect();
     let usage = usage(&programs, extra);
     let mut g = Gen::new(&usage, set);
     g.by_source = by_source;
+    g.target = target;
     let mut files = IndexMap::new();
     let mut paths = IndexMap::new();
     let mut module_css = IndexMap::new();
@@ -338,6 +341,7 @@ pub(crate) fn emit_module(
 ) -> Result<EmittedModule, String> {
     let mut g = Gen::new(usage, set);
     g.by_source = true;
+    g.target = target;
     g.usage_reads = Some(RefCell::new(UsageReads::default()));
     g.counters = start;
     let body = g.module(path, &set.programs[path]).map_err(|e| format!("{}: not compiled: {}", set.entry, e.0))?;
@@ -355,6 +359,7 @@ struct Gen<'p> {
     file: String,
     /// Modules imported by source path, for a bundler (`compile_linked`), not as sibling `.mjs` files.
     by_source: bool,
+    target: Target,
     css: Vec<String>,
     /// module-level code: hoisted server functions and the module's error classes
     top: Vec<S>,
@@ -389,6 +394,7 @@ impl<'p> Gen<'p> {
             set,
             file: "main.rx".into(),
             by_source: false,
+            target: Target::Dom,
             css: vec![],
             top: vec![],
             top_fns: HashSet::new(),
@@ -530,7 +536,7 @@ impl<'p> Gen<'p> {
     fn chain(&mut self, name: &str, x: &Expr) -> R<E> {
         match &x.k {
             ExprKind::ServerFn { params, body, .. } => self.server_hoist(name, params, body, true),
-            ExprKind::Call { f, args } if matches!(&f.k, ExprKind::Id(_)) => {
+            ExprKind::Call { f, args, .. } if matches!(&f.k, ExprKind::Id(_)) => {
                 let ExprKind::Id(fname) = &f.k else { unreachable!() };
                 let found = self.mod_decls.iter().any(|d| matches!(d, Decl::Import { resolved: None, from, names, .. } if self.js_import(from) && names.iter().any(|n| &n.alias == fname)));
                 if !found {
@@ -914,7 +920,7 @@ impl<'p> Gen<'p> {
             let Decl::Action { name, params, body, .. } = d else { continue };
             let n0 = out.len();
             let penv = self.params(env, params);
-            let body = self.stmts(body, penv, &Ctx { imp: true, gen: true, ..Ctx::default() }, false)?;
+            let body = self.stmts(body, penv, &Ctx { imp: true, gen: true, host: true, ..Ctx::default() }, false)?;
             let gen = E::Func(Box::new(Func { name: None, params: params.iter().map(|p| P::Id(mg(p))).collect(), directives: vec![], body, is_async: false, generator: true }));
             out.push(konst(mg(name), rtc("action", vec![gen])));
             out.push(sexpr(rtc("reg", vec![str(name.clone()), obj(vec![("value", id(mg(name)))])])));
@@ -996,7 +1002,7 @@ impl<'p> Gen<'p> {
             for i in inputs {
                 ins.push(self.expr(i, env, &reactive())?);
             }
-            let apply = self.stmts(body, inner, &Ctx { imp: true, effect: true, ..Ctx::default() }, true)?;
+            let apply = self.stmts(body, inner, &Ctx { imp: true, effect: true, host: true, ..Ctx::default() }, true)?;
             // SC-2: the apply reads σ, untracked
             out.push(sexpr(rtc(
                 "effect",
@@ -1137,11 +1143,15 @@ impl<'p> Gen<'p> {
         };
         let pair = || Pat::Arr(vec![b.js.clone(), b.w.clone().unwrap()]);
         match d {
-            Decl::Source { name, init, question: false, .. } => {
+            Decl::Source { name, init, question: false, key, .. } => {
                 let x = self.expr(init, env, &reactive())?;
                 let mut args = vec![str(name.clone()), rtc("untrack", vec![thunk(x)])];
-                if self.uses(UsageKind::Optimistic, name) {
-                    args.push(E::Bool(true)); // AC-3: a guess over a writable — an optimistic layer derived from it
+                let guessed = self.uses(UsageKind::Optimistic, name);
+                if guessed || key.is_some() {
+                    args.push(E::Bool(guessed));
+                }
+                if let Some(key) = key {
+                    args.push(str(key.clone()));
                 }
                 let mut out = vec![S::Const(pair(), rtc("source", args)), self.reg(name, b, true)];
                 prev(&mut out);
@@ -1356,7 +1366,7 @@ impl<'p> Gen<'p> {
         }
         let ix = |r: &str, k: E| E::Index(Box::new(id(r)), Box::new(k), false);
         match &e.k {
-            ExprKind::Call { f, args } => {
+            ExprKind::Call { f, args, .. } => {
                 let ExprKind::Id(fname) = &f.k else { return Ok(None) };
                 let Some(fb) = self.lookup(env, fname).filter(|x| x.kind == Kind::Jfn) else { return Ok(None) };
                 let refs: Vec<bool> = fb.f.as_ref().unwrap().params.iter().map(|p| p.1).collect();
@@ -1412,7 +1422,7 @@ impl<'p> Gen<'p> {
         }
     }
     fn instantiate(&mut self, e: &Expr, env: Env) -> R<E> {
-        let ExprKind::Call { f, args } = &e.k else { unreachable!() };
+        let ExprKind::Call { f, args, .. } = &e.k else { unreachable!() };
         let ExprKind::Id(fname) = &f.k else { unreachable!() };
         let b = self.lookup(env, fname).unwrap();
         let mut out = vec![];
@@ -1543,7 +1553,7 @@ impl<'p> Gen<'p> {
             }
             // 07 CSS-5
             ExprKind::StyleMap { css, line } => self.class_map(css, *line)?,
-            ExprKind::Call { f, args } => {
+            ExprKind::Call { f, args, opt, .. } => {
                 // AC-6: Solid's until; the predicate is reactive scope
                 if let (ExprKind::Id(n), Some(Expr { k: ExprKind::Fn { body, .. }, .. })) = (&f.k, args.first()) {
                     if n == "until" && self.lookup(env, "until").is_none() {
@@ -1565,7 +1575,7 @@ impl<'p> Gen<'p> {
                 for a in args {
                     xs.push(self.expr(a, env, &Ctx { path: false, ..sub.clone() })?);
                 }
-                call(callee, xs)
+                E::Call(Box::new(callee), xs, *opt)
             }
             ExprKind::Arr(items) => {
                 let mut xs = vec![];
@@ -1583,6 +1593,7 @@ impl<'p> Gen<'p> {
                     ps.push(match f {
                         crate::ast::Field::Spread(x) => Prop::Spread(self.expr(x, env, &sub)?),
                         crate::ast::Field::Kv { key, v } => Prop::Kv(Key::Str(key.clone()), self.expr(v, env, &sub)?),
+                        crate::ast::Field::Computed { key, v } => Prop::Kv(Key::Computed(Box::new(self.expr(key, env, &sub)?)), self.expr(v, env, &sub)?),
                     });
                 }
                 E::Obj(ps)
@@ -1590,20 +1601,21 @@ impl<'p> Gen<'p> {
             ExprKind::Fn { params, body, stmts } => {
                 let inner = self.params(env, params);
                 let ps: Vec<P> = params.iter().map(|p| P::Id(mg(p))).collect();
+                let host = ctx.host || ctx.event;
                 match stmts {
                     Some(ss) if crate::infer::inferred_action(ss).is_some() => {
                         // AC-1b: an inferred action lowers as `action { … }` does, to Solid's action()
-                        let b = self.stmts(ss, inner, &Ctx { imp: true, gen: true, dynamic: ctx.dynamic, effect: ctx.effect, ..Ctx::default() }, false)?;
+                        let b = self.stmts(ss, inner, &Ctx { imp: true, gen: true, dynamic: ctx.dynamic, effect: ctx.effect, host, ..Ctx::default() }, false)?;
                         let gen = E::Func(Box::new(Func { name: None, params: vec![], directives: vec![], body: b, is_async: false, generator: true }));
                         E::Arrow { params: ps, body: Body::Expr(Box::new(call(rtc("action", vec![gen]), vec![]))), is_async: false }
                     }
                     Some(ss) => {
                         let is_async = has_await_json(&Value::Array(ss.iter().map(|s| s.to_json()).collect()));
-                        let b = self.stmts(ss, inner, &Ctx { imp: true, is_async, dynamic: ctx.dynamic, effect: ctx.effect, ..Ctx::default() }, false)?;
+                        let b = self.stmts(ss, inner, &Ctx { imp: true, is_async, dynamic: ctx.dynamic, effect: ctx.effect, host, ..Ctx::default() }, false)?;
                         arrow_block(ps, b, is_async)
                     }
                     None => {
-                        let b = self.expr(body, inner, &Ctx { imp: ctx.imp, dynamic: ctx.dynamic, effect: ctx.effect, ..Ctx::default() })?;
+                        let b = self.expr(body, inner, &Ctx { imp: ctx.imp, dynamic: ctx.dynamic, effect: ctx.effect, host, ..Ctx::default() })?;
                         E::Arrow { params: ps, body: Body::Expr(Box::new(b)), is_async: false }
                     }
                 }
@@ -1618,6 +1630,7 @@ impl<'p> Gen<'p> {
                     op => bin(static_op(op), l, r),
                 }
             }
+            ExprKind::Cast { e: x, .. } => self.expr(x, env, ctx)?,
             ExprKind::Un { op, e: x } => E::Un(static_op(op), Box::new(self.expr(x, env, &sub)?)),
             ExprKind::Draft { .. } => return fail("a draft is an equation's whole expression"),
             ExprKind::Spread(_) => return fail("spread outside an array literal"),
@@ -1631,6 +1644,9 @@ impl<'p> Gen<'p> {
         let Some(b) = self.lookup(env, name) else {
             if builtin(name) {
                 return Ok(dot(id("__B"), name));
+            }
+            if PURE_GLOBALS.contains(&name) || HOST_GLOBALS.contains(&name) {
+                return Ok(if name == "Math" && !ctx.host { rt("pureMath") } else { id(name) });
             }
             if ctx.dynamic {
                 return Ok(if name == "log" {
@@ -1764,7 +1780,7 @@ impl<'p> Gen<'p> {
                     out.push(sexpr(if matches!(&s.k, StmtKind::Refresh(_)) { rtc("refresh", vec![str(n.clone()), get]) } else { rtc("affects", vec![get]) }));
                 }
                 StmtKind::Action(body) => {
-                    let b = self.stmts(body, env, &Ctx { imp: true, gen: true, dynamic: ctx.dynamic, ..Ctx::default() }, false)?;
+                    let b = self.stmts(body, env, &Ctx { imp: true, gen: true, dynamic: ctx.dynamic, host: true, ..Ctx::default() }, false)?;
                     let gen = E::Func(Box::new(Func { name: None, params: vec![], directives: vec![], body: b, is_async: false, generator: true }));
                     out.push(sexpr(call(rtc("action", vec![gen]), vec![])));
                 }
@@ -1847,8 +1863,22 @@ impl<'p> Gen<'p> {
         Ok(Child::Expr(call(f, vec![])))
     }
     fn attr(&mut self, name: &str, e: &Expr, env: Env) -> R<(String, AttrValue)> {
-        let x = self.expr(e, env, &Ctx { imp: is_handler(name), ..Ctx::default() })?;
+        let event = is_handler(name);
+        let x = self.expr(e, env, &Ctx { imp: event, event, ..Ctx::default() })?;
         Ok((name.to_string(), AttrValue::Expr(x)))
+    }
+    fn element_attr(&mut self, name: &str, e: &Expr, env: Env) -> R<(String, AttrValue)> {
+        let attr = self.attr(name, e, env)?;
+        let stable = match &e.k {
+            ExprKind::Fn { .. } | ExprKind::Lit(_) => true,
+            ExprKind::Id(name) => self.lookup(env, name).is_some_and(|bind| !matches!(bind.kind, Kind::Src | Kind::Acc)),
+            _ => false,
+        };
+        if !is_handler(name) || stable {
+            return Ok(attr);
+        }
+        let (name, AttrValue::Expr(value)) = attr else { unreachable!() };
+        Ok((name, AttrValue::Expr(rtc("event", vec![thunk(value)]))))
     }
     fn child(&mut self, m: &Markup, env: Env) -> R<Option<Child>> {
         let re = reactive();
@@ -1900,7 +1930,7 @@ impl<'p> Gen<'p> {
                             let h = h.clone();
                             ("class".to_string(), AttrValue::Expr(rtc("scopedClass", vec![self.expr(&a.e, env, &re)?, str(h)])))
                         }
-                        _ => self.attr(&a.name, &a.e, env)?,
+                        _ => self.element_attr(&a.name, &a.e, env)?,
                     });
                 }
                 // CSS-2: every HTML element of the view
@@ -1912,7 +1942,20 @@ impl<'p> Gen<'p> {
                 if VOID_TAGS.contains(&tag.as_str()) {
                     el(JsxName::Ident(tag.clone()), xs, vec![], true)
                 } else {
-                    el(JsxName::Ident(tag.clone()), xs, self.kids(children, env)?, false)
+                    let mut kids = self.kids(children, env)?;
+                    if self.target == Target::Universal && kids.len() > 1
+                        && children.iter().all(|child| matches!(child.kind, MarkupKind::Text(_) | MarkupKind::Read(_)))
+                        && children.iter().any(|child| matches!(child.kind, MarkupKind::Read(_)))
+                    {
+                        // A scalar child uses the host's replaceText path. A view inside the run keeps
+                        // its normal child nodes and lifecycle.
+                        let parts = kids.into_iter().map(|kid| match kid {
+                            Child::Expr(value) => value,
+                            _ => unreachable!("text and read children lower to expressions"),
+                        }).collect();
+                        kids = vec![Child::Expr(rtc("textRun", vec![E::Arr(parts)]))];
+                    }
+                    el(JsxName::Ident(tag.clone()), xs, kids, false)
                 }
             }
             MarkupKind::Mif { c, t, t_decls, f, f_decls } => {

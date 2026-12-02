@@ -42,6 +42,13 @@ impl Diagnostic {
 }
 
 const BUILTINS: &[&str] = &["len", "str", "map", "filter", "sum", "fail", "fetch", "every", "indexOf"];
+pub(crate) const PURE_GLOBALS: &[&str] = &["Object", "Array", "Math", "JSON", "Number", "String", "Boolean", "Symbol", "Promise"];
+pub(crate) const HOST_GLOBALS: &[&str] = &[
+    "window", "document", "navigator", "location", "localStorage", "sessionStorage", "setTimeout", "clearTimeout",
+    "setInterval", "clearInterval", "requestAnimationFrame", "cancelAnimationFrame", "queueMicrotask", "Date",
+    "performance", "crypto", "structuredClone",
+];
+
 /// EF-5's cleanup shapes: a `return` of a closure anywhere in the body, a closure as its last expression, or an expression body that is one.
 fn returns_closure(f: &Expr) -> bool {
     fn in_stmts(ss: &[Stmt]) -> bool {
@@ -303,10 +310,15 @@ struct Ctx {
     in_fn: bool,
     in_action: bool,
     server: bool,
+    host: bool,
+    event: bool,
 }
 impl Ctx {
     fn reactive() -> Ctx {
         Ctx::default()
+    }
+    fn event() -> Ctx {
+        Ctx { event: true, ..Ctx::imperative() }
     }
     fn imperative() -> Ctx {
         Ctx { imperative: true, ..Ctx::default() }
@@ -464,7 +476,7 @@ pub(crate) fn children<'a>(n: Node<'a>, paths: bool) -> Vec<Node<'a>> {
         Node::E(e) => match &e.k {
             ExprKind::Lit(_) | ExprKind::Id(_) | ExprKind::Use(_) | ExprKind::StyleMap { .. } => {}
             ExprKind::Bin { l, r, .. } => out.extend([Node::E(l), Node::E(r)]),
-            ExprKind::Un { e, .. } | ExprKind::Peek(e) | ExprKind::Latest(e) | ExprKind::Pending(e) | ExprKind::Spread(e) | ExprKind::Omit { e, .. } | ExprKind::Throw(e) => out.push(Node::E(e)),
+            ExprKind::Un { e, .. } | ExprKind::Cast { e, .. } | ExprKind::Peek(e) | ExprKind::Latest(e) | ExprKind::Pending(e) | ExprKind::Spread(e) | ExprKind::Omit { e, .. } | ExprKind::Throw(e) => out.push(Node::E(e)),
             ExprKind::Pre { init, .. } => out.extend(init.iter().map(|x| Node::E(x))),
             ExprKind::Await { e, init, .. } => {
                 out.push(Node::E(e));
@@ -474,15 +486,19 @@ pub(crate) fn children<'a>(n: Node<'a>, paths: bool) -> Vec<Node<'a>> {
             ExprKind::Tpl(parts) => out.extend(parts.iter().filter_map(|p| if let TplPart::Expr(e) = p { Some(Node::E(e)) } else { None })),
             ExprKind::Member { o, .. } => out.push(Node::E(o)),
             ExprKind::Index { o, i, .. } => out.extend([Node::E(o), Node::E(i)]),
-            ExprKind::Call { f, args } => {
+            ExprKind::Call { f, args, .. } => {
                 out.push(Node::E(f));
                 out.extend(args.iter().map(Node::E));
             }
             ExprKind::Arr(items) => out.extend(items.iter().map(Node::E)),
-            ExprKind::Rec(fields) => out.extend(fields.iter().map(|f| match f {
-                Field::Kv { v, .. } => Node::E(v),
-                Field::Spread(e) => Node::E(e),
-            })),
+            ExprKind::Rec(fields) => {
+                for field in fields {
+                    match field {
+                        Field::Kv { v, .. } | Field::Spread(v) => out.push(Node::E(v)),
+                        Field::Computed { key, v } => out.extend([Node::E(key), Node::E(v)]),
+                    }
+                }
+            }
             ExprKind::Fn { body, stmts, .. } => {
                 out.push(Node::E(body));
                 if let Some(s) = stmts {
@@ -549,7 +565,7 @@ pub(crate) fn free_names(e: &Expr, bound: &HashSet<String>, out: &mut IndexSet<S
                 go(i, out);
             }
         }
-        ExprKind::Latest(x) | ExprKind::Pending(x) | ExprKind::Un { e: x, .. } | ExprKind::Spread(x) | ExprKind::Omit { e: x, .. } => go(x, out),
+        ExprKind::Latest(x) | ExprKind::Pending(x) | ExprKind::Un { e: x, .. } | ExprKind::Cast { e: x, .. } | ExprKind::Spread(x) | ExprKind::Omit { e: x, .. } => go(x, out),
         ExprKind::Bin { l, r, .. } => {
             go(l, out);
             go(r, out);
@@ -571,7 +587,7 @@ pub(crate) fn free_names(e: &Expr, bound: &HashSet<String>, out: &mut IndexSet<S
             go(o, out);
             go(i, out);
         }
-        ExprKind::Call { f, args } => {
+        ExprKind::Call { f, args, .. } => {
             go(f, out);
             for a in args {
                 go(a, out);
@@ -587,6 +603,7 @@ pub(crate) fn free_names(e: &Expr, bound: &HashSet<String>, out: &mut IndexSet<S
                 match f {
                     Field::Kv { v, .. } => go(v, out),
                     Field::Spread(x) => go(x, out),
+                    Field::Computed { key, v } => { go(key, out); go(v, out); }
                 }
             }
         }
@@ -705,7 +722,7 @@ fn reads_outside_peek(n: Node, out: &mut IndexSet<String>) {
 }
 /// `map(xs, x => ({…}))` / `xs.map(x => ({…}))`
 fn maps_into_records(e: &Expr) -> bool {
-    let ExprKind::Call { f, args } = &e.k else { return false };
+    let ExprKind::Call { f, args, .. } = &e.k else { return false };
     let fn_arg = match &f.k {
         ExprKind::Id(n) if n == "map" => args.get(1),
         ExprKind::Member { p, .. } if p == "map" => args.first(),
@@ -736,6 +753,7 @@ pub fn show(e: &Expr) -> String {
             Lit::Bool(b) => b.to_string(),
             Lit::Num(n) => js_number(*n),
             Lit::Str(s) => js_string(s),
+            Lit::Regex { pattern, flags } => format!("/{pattern}/{flags}"),
         },
         ExprKind::Id(n) => n.clone(),
         ExprKind::Member { o, p, .. } => format!("{}.{}", show(o), p),
@@ -1852,7 +1870,7 @@ impl<'a> Checker<'a> {
                 } else {
                     "memo"
                 };
-                if let ExprKind::Call { f, args } = &e.k {
+                if let ExprKind::Call { f, args, .. } = &e.k {
                     if let ExprKind::Id(fname) = &f.k {
                         if let Some(fs) = self.lookup(env, fname) {
                             if self.syms[fs].kind == SymKind::Fn && self.syms[fs].instantiating {
@@ -1908,7 +1926,7 @@ impl<'a> Checker<'a> {
                     c.comp("apply", env, None, None, |c| {
                         let region = c.reg(env);
                         let inner = c.env(Some(env), region);
-                        c.stmts(body, inner, Ctx::imperative());
+                        c.stmts(body, inner, Ctx { host: true, ..Ctx::imperative() });
                     });
                     c.run_checks(body, false, &[], false);
                 });
@@ -1920,7 +1938,7 @@ impl<'a> Checker<'a> {
                 for p in params {
                     self.set_value(inner, p, *line as i64);
                 }
-                self.comp("action", env, Some(name.clone()), None, |c| c.stmts(body, inner, Ctx { in_action: true, ..Ctx::imperative() }));
+                self.comp("action", env, Some(name.clone()), None, |c| c.stmts(body, inner, Ctx { host: true, in_action: true, ..Ctx::imperative() }));
                 self.actions.push(ActionRec { name: name.clone(), body, env: inner, line: *line as i64 });
                 let ptypes: Vec<Option<String>> = ptypes.iter().map(|t| t.as_ref().map(|t| if self.scalar_aliases.contains(t.trim()) { "string".to_string() } else { t.clone() })).collect();
                 self.run_checks_with(body, true, params, false, ptypes, Some(inner), None);
@@ -2107,8 +2125,25 @@ impl<'a> Checker<'a> {
         if ctx.imperative && (name == "log" || DOLLAR_PARAM.is_match(name)) {
             return None;
         }
-        self.err("UNBOUND", "SCOPE", format!("{} is not declared here (a component sees its declaration site, not its caller — RG-7a)", name));
+        if PURE_GLOBALS.contains(&name) {
+            return None;
+        }
+        if HOST_GLOBALS.contains(&name) {
+            if !ctx.host {
+                self.host_unbound(name);
+            }
+            return None;
+        }
+        let hint = if name == "HTMLInputElement" {
+            r#" — use HTMLInputElement in a type annotation or import a runtime type guard from JS"#
+        } else {
+            ""
+        };
+        self.err("UNBOUND", "SCOPE", format!("{name} is not declared here (a component sees its declaration site, not its caller — RG-7a){hint}"));
         None
+    }
+    fn host_unbound(&mut self, name: &str) {
+        self.err("UNBOUND", "SV-7a", format!("{name} is only bound in an effect, action, or event-handler body"));
     }
     /// 12 SF-3/SF-5: what a name may be on this side.
     fn sided(&mut self, s: SId, ctx: Ctx) {
@@ -2244,7 +2279,7 @@ impl<'a> Checker<'a> {
                 self.expr(x, env, ctx, None);
                 self.model.probe = save;
             }
-            ExprKind::Un { e: x, .. } | ExprKind::Spread(x) | ExprKind::Omit { e: x, .. } => self.expr(x, env, ctx, None),
+            ExprKind::Un { e: x, .. } | ExprKind::Cast { e: x, .. } | ExprKind::Spread(x) | ExprKind::Omit { e: x, .. } => self.expr(x, env, ctx, None),
             ExprKind::Await { e: inner, init, .. } => {
                 if ctx.imperative && !self.stmt_awaits.contains(&(e as *const Expr)) {
                     let sh = show(e);
@@ -2310,6 +2345,9 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Member { o, p, .. } => {
+                if !ctx.host && p == "random" && matches!(&o.k, ExprKind::Id(name) if name == "Math") && self.lookup(env, "Math").is_none() {
+                    self.host_unbound("Math.random");
+                }
                 if let ExprKind::Id(_) = &o.k {
                     self.expr(o, env, ctx, Some(p));
                 } else {
@@ -2317,6 +2355,11 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Index { o, i, .. } => {
+                if !ctx.host && matches!(&i.k, ExprKind::Lit(Lit::Str(key)) if key == "random")
+                    && matches!(&o.k, ExprKind::Id(name) if name == "Math") && self.lookup(env, "Math").is_none()
+                {
+                    self.host_unbound("Math.random");
+                }
                 self.expr(o, env, ctx, None);
                 self.expr(i, env, ctx, None);
             }
@@ -2330,11 +2373,16 @@ impl<'a> Checker<'a> {
                     match f {
                         Field::Kv { v, .. } => self.expr(v, env, ctx, None),
                         Field::Spread(x) => self.expr(x, env, ctx, None),
+                        Field::Computed { key, v } => { self.expr(key, env, ctx, None); self.expr(v, env, ctx, None); }
                     }
                 }
             }
-            ExprKind::Call { f, args } => {
-                if let ExprKind::Id(fname) = &f.k {
+            ExprKind::Call { f, args, .. } => {
+                let mut callee = &**f;
+                while let ExprKind::Cast { e, .. } = &callee.k {
+                    callee = e;
+                }
+                if let ExprKind::Id(fname) = &callee.k {
                     if fname == "until" && self.lookup(env, "until").is_none() {
                         if !ctx.imperative {
                             self.err("IO_IN_REACTIVE", "AC-6", "until(…) waits for the world to confirm a condition: it is called from imperative scope (an action or a handler), and awaited".into());
@@ -2369,7 +2417,7 @@ impl<'a> Checker<'a> {
                             self.err("SETTLED_CLEANUP_UNOWNED", "EF-7", "an onSettled callback returns a cleanup, but it has no region to bind it to: setup with teardown is `effect () { … }` (EF-4, EF-5)".into());
                         }
                         // the callback is imperative scope
-                        self.expr(&args[0], env, Ctx { server: ctx.server, ..Ctx::imperative() }, None);
+                        self.expr(&args[0], env, Ctx { event: false, ..ctx }, None);
                         return;
                     }
                     let s = self.lookup(env, fname);
@@ -2421,6 +2469,7 @@ impl<'a> Checker<'a> {
                 for p in params {
                     self.set_value(inner, p, self.line);
                 }
+                let host = ctx.host || ctx.event;
                 if let Some(ss) = stmts {
                     if !ctx.imperative {
                         self.err("REACTIVE_WRITE_IN_OWNED_SCOPE", "W-2", "a statement-bodied closure in reactive scope (SC-3: a closure created here is a pure function)".into());
@@ -2428,7 +2477,7 @@ impl<'a> Checker<'a> {
                     }
                     // AC-1b: an arrow that guesses, or writes and awaits, is an action
                     let why = if ctx.server { None } else { inferred_action(ss) };
-                    self.stmts(ss, inner, Ctx { server: ctx.server, in_action: why.is_some(), ..Ctx::imperative() });
+                    self.stmts(ss, inner, Ctx { host, server: ctx.server, in_action: why.is_some(), ..Ctx::imperative() });
                     if let Some(w) = why {
                         self.actions.push(ActionRec { name: format!("inferred here (AC-1b: {})", trigger_text(w)), body: ss, env: inner, line: self.line });
                     }
@@ -2437,7 +2486,7 @@ impl<'a> Checker<'a> {
                     }
                     return;
                 }
-                self.expr(body, inner, Ctx { imperative: ctx.imperative, in_fn: ctx.in_fn, server: ctx.server, in_action: false }, None);
+                self.expr(body, inner, Ctx { host, event: false, in_action: false, ..ctx }, None);
             }
             ExprKind::Draft { seed, body } => {
                 self.expr(seed, env, ctx, None);
@@ -2638,7 +2687,7 @@ impl<'a> Checker<'a> {
                         self.err("SERVER_CAPTURE", "SF-3", "`action { … }` in a server function's body: it is the client's (do it in the action that awaited the call)".into());
                         continue;
                     }
-                    self.comp("action", env, Some("(inline)".into()), None, |c| c.stmts(body, env, Ctx { in_action: true, ..Ctx::imperative() }));
+                    self.comp("action", env, Some("(inline)".into()), None, |c| c.stmts(body, env, Ctx { host: true, in_action: true, ..Ctx::imperative() }));
                     self.actions.push(ActionRec { name: "(inline)".into(), body, env, line: self.line });
                     self.run_checks(body, true, &[], false);
                 }
@@ -2727,7 +2776,7 @@ impl<'a> Checker<'a> {
                 let m = self.prop_mark(s, format!("{}.{}", self.syms[s].name, p), p);
                 out.push(m);
             }
-            Node::E(Expr { k: ExprKind::Call { f, args }, .. }) => {
+            Node::E(Expr { k: ExprKind::Call { f, args, .. }, .. }) => {
                 let fs = match &f.k {
                     ExprKind::Id(name) => self.lookup(env, name),
                     _ => None,
@@ -2972,7 +3021,7 @@ impl<'a> Checker<'a> {
                         }
                         for a in attrs {
                             let h = is_handler(&a.name);
-                            let c2 = if h { Ctx::imperative() } else { Ctx::reactive() };
+                            let c2 = if h { Ctx::event() } else { Ctx::reactive() };
                             self.comp(if h { "handler" } else { "prop" }, env, None, Some(format!("{} {}", tag, a.name)), |c| c.expr(&a.e, env, c2, None));
                         }
                         if is_comp {
@@ -2992,7 +3041,7 @@ impl<'a> Checker<'a> {
                     }
                     for a in attrs {
                         let h = is_handler(&a.name);
-                        let c2 = if h { Ctx::imperative() } else { Ctx::reactive() };
+                        let c2 = if h { Ctx::event() } else { Ctx::reactive() };
                         self.comp(if h { "handler" } else { "reader" }, env, None, Some(format!("{} {}", tag, a.name)), |c| c.expr(&a.e, env, c2, None));
                         if !h {
                             self.readers.push(ReaderRec { region, e: &a.e, env, line: self.line });
@@ -4014,7 +4063,7 @@ impl<'a> Checker<'a> {
                 out.add(f);
                 out
             }
-            ExprKind::Call { f, args } => {
+            ExprKind::Call { f, args, .. } => {
                 match &f.k {
                     ExprKind::Id(fname) if !bound.contains_key(fname) => {
                         if let Some(s) = self.lookup(env, fname) {
@@ -4075,7 +4124,7 @@ impl<'a> Checker<'a> {
                 a.extend(self.rejects(f, env, seen));
                 a
             }
-            ExprKind::Call { f, args } => {
+            ExprKind::Call { f, args, .. } => {
                 let r = root(f);
                 if let ExprKind::Id(fname) = &f.k {
                     if fname == "until" && self.lookup(env, "until").is_none() {

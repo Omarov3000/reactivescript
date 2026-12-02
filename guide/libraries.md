@@ -26,9 +26,13 @@ export pure fn createEventListener(target: EventTarget, type: string, handler: (
 
 Where the file goes:
 
+A standalone `.d.rx` file is checked with the declaration grammar. It has no executable view or TSX projection.
+
 - **Your own JS module:** `./media.js` with `./media.d.rx` beside it.
 - **A package that ships one:** nothing to do. The compiler resolves the import the way a bundler does (`exports`,
   `module`, `main`) and reads the `.d.rx` beside that file (`dist/index.jsx` → `dist/index.d.rx`).
+- **A package that exports `.rx` directly:** import its exported subpath, such as
+  `import { Icon } from "@example/ui/components/icon.rx"`. The export may also use an extensionless public name.
 - **A package that doesn't:** re-export what you use from a local file and declare that:
   `export { createMediaQuery } from "@solid-primitives/media"` in `./media.js`, then `./media.d.rx` as above.
 

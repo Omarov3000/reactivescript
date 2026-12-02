@@ -240,12 +240,18 @@ The ideal SV-3c points at: nothing the program can say computes one thing
 on the server and another in the browser. What is left is assertions an
 author writes, and Solid's runtime parity (CP-1b), which `ref/ssr/` tests.
 
-- **SV-7a (Inside `.rx`).** Already so: there are no globals (`Math`,
-  `Date` and `window` are `UNBOUND` until imported), reactive scope has no
-  io (R-io-3), and every answer the mount used is the server's (SV-3b). So
-  an equation is a function of its inputs, and its inputs — initializers,
-  props, provisions, answers — are the same on both sides. The only way out
-  of the language is an import.
+- **SV-7a (Inside `.rx`).** Reactive scope has no io (R-io-3), and every answer
+  the mount used is the server's (SV-3b). Equations are functions of their
+  inputs, which are the same on both sides. `Object`, `Array`, `Math` (except
+  `random`), `JSON`, `Number`, `String`, `Boolean`, `Symbol`, and the static
+  functions of `Promise` are bound as pure values.
+  `window`, `document`, `navigator`, `location`, `localStorage`,
+  `sessionStorage`, `setTimeout`, `clearTimeout`, `setInterval`,
+  `clearInterval`, `requestAnimationFrame`, `cancelAnimationFrame`,
+  `queueMicrotask`, `Date`, `performance`, `Math.random`, `crypto`, and
+  `structuredClone` are bound only in effect, action, and event-handler
+  bodies. Those bodies run on the client. Other host values enter through
+  imports. DOM interface names are available in type annotations.
 - **SV-7b (Client questions).** An equation that awaits `client` JS (12
   SF-5b) is not asked on the server. Its reader shows what holds it there:
   under a `loading` region, the fallback; with a first paint (`-> v`, R-7),

@@ -390,7 +390,7 @@ impl Session {
         if let Err(error) = self.emit() {
             // app reports whole-program lowering errors before any target compiler error.
             let set = self.set.as_ref().unwrap();
-            return Err(match compile_linked(set, &[], true) {
+            return Err(match compile_linked(set, &[], true, self.target) {
                 Err(e) => compile_error(&self.entry, &e.0),
                 Ok(_) => error,
             });

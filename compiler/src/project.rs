@@ -726,7 +726,10 @@ impl Proj<'_> {
         }
         match &e.k {
             ExprKind::Lit(l) => {
-                let t = j(l);
+                let t = match l {
+                    Lit::Regex { pattern, flags } => format!("/{pattern}/{flags}"),
+                    _ => j(l),
+                };
                 let at = src_at(&t);
                 Code::new().at(&t, at)
             }
@@ -787,10 +790,9 @@ impl Proj<'_> {
             }
             ExprKind::Index { o, i, opt } => go!(o).t(if *opt { "?.[" } else { "[" }).c(go!(i)).t("]"),
             ExprKind::StyleMap { css, .. } => Code::of(&class_map(css)),
-            ExprKind::Call { f, args } => {
-                let fc = go!(f);
+            ExprKind::Call { f, args, opt, types } => {
                 let a = args.iter().map(|a| go!(a)).collect();
-                fc.t("(").c(Code::join(a, ", ")).t(")")
+                go!(f).t(if *opt { "?." } else { "" }).t(types.as_deref().unwrap_or("")).t("(").c(Code::join(a, ", ")).t(")")
             }
             ExprKind::Arr(items) => {
                 let a = items.iter().map(|a| go!(a)).collect();
@@ -802,6 +804,7 @@ impl Proj<'_> {
                     .map(|f| match f {
                         Field::Spread(x) => Code::of("...").c(go!(x)),
                         Field::Kv { key, v } => Code::of(&js_str(key)).t(": ").c(go!(v)),
+                        Field::Computed { key, v } => Code::of("[").c(go!(key)).t("]: ").c(go!(v)),
                     })
                     .collect();
                 Code::of("({ ").c(Code::join(fs, ", ")).t(" })")
@@ -848,7 +851,8 @@ impl Proj<'_> {
                 };
                 Code::of("(").c(go!(l)).t(&format!(" {o} ")).c(go!(r)).t(")")
             }
-            ExprKind::Un { op, e: x } => Code::of("(").t(op).c(go!(x)).t(")"),
+            ExprKind::Cast { e: x, ty } => Code::of("(").c(go!(x)).t(" as ").t(ty).t(")"),
+            ExprKind::Un { op, e: x } => Code::of("(").t(op).t(if op == "typeof" { " " } else { "" }).c(go!(x)).t(")"),
         }
     }
     /// What `f` writes, as one piece of text (a closure's body).

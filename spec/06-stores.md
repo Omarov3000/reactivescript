@@ -63,6 +63,9 @@ selected = draft(pre selected -> {}) { d[id] := true; d[prevId] := false }
   per-key path updates (their readers run only for changed keys); new keys
   create, missing keys remove; a reorder moves rows (S-store-3). `pending?`
   and `latest` on an element follow the key.
+  An indexed write that supplies the same key updates the row in place.
+  Its changed fields notify their readers under ST-2a. List membership and
+  order remain the same. A write with a different key changes membership.
   The key applies at any depth, as Solid's: on a record (`x key k = { a: …,
   b: … }`) every list inside it is reconciled by `k` (taken by default,
   2026-11-15).
