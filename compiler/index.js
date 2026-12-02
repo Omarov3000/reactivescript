@@ -837,6 +837,7 @@ module.exports.__napiBindingTarget = __napiStampBindingTarget(nativeBinding, __n
 module.exports = nativeBinding
 module.exports.app = nativeBinding.app
 module.exports.analyze = nativeBinding.analyze
+module.exports.parse = nativeBinding.parse
 module.exports.projectionPrelude = nativeBinding.projectionPrelude
 module.exports.createSession = nativeBinding.createSession
 module.exports.CompilerSession = nativeBinding.CompilerSession

@@ -19,6 +19,18 @@ pub fn analyze(file: String, content: String, prelude: String) -> String {
     crate::serve::analyze(&params, &|path| std::fs::read_to_string(path).ok()).to_string()
 }
 
+/// The parser's syntax tree as JSON text. Declaration paths use the declaration grammar.
+#[napi]
+pub fn parse(source: String, path: String) -> napi::Result<String> {
+    let parse_error = |error| napi::Error::from_reason(format!("{path}: {error}"));
+    let json = if path.ends_with(".d.rx") {
+        serde_json::to_string(&crate::parse::parse_declarations(&source).map_err(parse_error)?)
+    } else {
+        serde_json::to_string(&crate::parse::parse_program(&source).map_err(parse_error)?)
+    };
+    json.map_err(|error| napi::Error::from_reason(format!("{path}: {error}")))
+}
+
 /// The TypeScript declarations used by the editor projection.
 #[napi]
 pub fn projection_prelude() -> String {
@@ -38,8 +50,13 @@ impl CompilerSession {
     }
 
     #[napi]
-    pub fn update(&mut self, path: String, text: String) -> String {
-        self.inner.update(&path, text).to_string()
+    pub fn update(&mut self, path: String, text: Option<String>) -> String {
+        self.inner.update_input(&path, text).to_string()
+    }
+
+    #[napi]
+    pub fn inputs(&self) -> Vec<String> {
+        self.inner.inputs()
     }
 
     #[napi]

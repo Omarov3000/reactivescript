@@ -15,6 +15,7 @@ for (const d of ["solid-js", "@solidjs"]) symlinkSync(path.join(here, "node_modu
 let fail = 0;
 const check = (name, ok, detail = "") => { if (!ok) fail++; console.log(`${ok ? "✓" : "✗"} ${name}${detail ? `: ${detail}` : ""}`); };
 try {
+  execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "conformance.mjs"], { cwd: here, stdio: "inherit" });
   const probe = `import("@reactivescript/runtime").then(m => console.log(Object.keys(m).sort().join(",")))`;
   for (const [cond, build] of [["browser", "web"], ["node", "server"]]) {
     const keys = execFileSync(process.execPath, ["--conditions=" + cond, "--input-type=module", "-e", probe], { cwd: tmp }).toString().trim();

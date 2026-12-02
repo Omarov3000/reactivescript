@@ -57,6 +57,7 @@ struct FnRef {
 struct Bind {
     kind: Kind,
     js: String,
+    key: Option<String>,
     w: Option<String>,
     f: Option<FnRef>,
     prev: Option<String>,
@@ -67,7 +68,7 @@ struct Bind {
     inst: Option<String>,
 }
 fn bind(kind: Kind, js: impl Into<String>) -> Bind {
-    Bind { kind, js: js.into(), w: None, f: None, prev: None, client: false, shape: None, inst: None }
+    Bind { kind, js: js.into(), key: None, w: None, f: None, prev: None, client: false, shape: None, inst: None }
 }
 fn val(js: impl Into<String>) -> Bind {
     bind(Kind::Val, js)
@@ -284,10 +285,11 @@ pub(crate) struct ImportBinding {
     is_type: bool,
     kind: Kind,
     params: Option<Vec<(String, bool)>>,
+    key: Option<String>,
 }
 
 pub(crate) fn import_binding(set: &ModuleSet, path: &str, name: &str) -> ImportBinding {
-    let mut result = ImportBinding { is_type: false, kind: Kind::Val, params: None };
+    let mut result = ImportBinding { is_type: false, kind: Kind::Val, params: None, key: None };
     let sig = set.signatures.get(path).and_then(|s| s.exports.get(name));
     result.is_type = matches!(sig, Some(ExportSig::Type));
     if let Some(program) = set.programs.get(path) {
@@ -301,7 +303,10 @@ pub(crate) fn import_binding(set: &ModuleSet, path: &str, name: &str) -> ImportB
             }
             Some(Decl::Component { .. }) => result.kind = Kind::Comp,
             Some(Decl::Action { .. }) => result.kind = Kind::Act,
-            Some(Decl::Source { .. } | Decl::Eq { .. }) => result.kind = Kind::Acc,
+            Some(Decl::Source { key, .. } | Decl::Eq { key, .. }) => {
+                result.kind = Kind::Acc;
+                result.key = key.clone();
+            }
             _ => {}
         }
     } else {
@@ -758,6 +763,7 @@ impl<'p> Gen<'p> {
                 }
                 let js = if import.kind == Kind::Comp { cm(&n.alias) } else { mg(&n.alias) };
                 let mut ib = bind(import.kind, js);
+                ib.key = import.key;
                 ib.f = import.params.map(|params| FnRef { params, decl: None });
                 let js = ib.js.clone();
                 self.set(env, &n.alias, ib);
@@ -794,16 +800,18 @@ impl<'p> Gen<'p> {
                 Decl::Component { name, .. } => self.set(env, name, bind(Kind::Comp, cm(name))),
                 Decl::Action { name, .. } => self.set(env, name, bind(Kind::Act, mg(name))),
                 Decl::Server { name, .. } | Decl::Error { name, .. } | Decl::Context { name, .. } => self.set(env, name, val(mg(name))),
-                Decl::Source { name, .. } => {
+                Decl::Source { name, key, .. } => {
                     let mut b = bind(Kind::Src, mg(name));
+                    b.key = key.clone();
                     b.w = Some(format!("w${name}"));
                     b.prev = self.uses(UsageKind::Prev, name).then(|| format!("p${name}"));
                     self.set(env, name, b);
                 }
                 // SF-1d: a server fn, not an accessor
                 Decl::Eq { name, e, .. } if unwrap_server(e).is_some() => self.set(env, name, val(mg(name))),
-                Decl::Eq { name, e, deferred, .. } => {
+                Decl::Eq { name, e, key, deferred, .. } => {
                     let mut b = bind(Kind::Acc, mg(name));
+                    b.key = key.clone();
                     if let ExprKind::Call { f, .. } = &e.k {
                         if let ExprKind::Id(fname) = &f.k {
                             if let Some(jf) = self.lookup(env, fname).filter(|x| x.kind == Kind::Jfn) {
@@ -1814,15 +1822,15 @@ impl<'p> Gen<'p> {
     fn guessed_eq(&self, name: &str, e: &Expr, deferred: bool) -> bool {
         !deferred && !matches!(&e.k, ExprKind::Draft { .. }) && unwrap_server(e).is_none() && self.uses(UsageKind::Optimistic, name)
     }
-    fn region_fn(&mut self, decls: &[Decl], view: &[Markup], env: Env, param: Option<String>, narrow: Option<(String, Bind)>, bind_name: Option<String>) -> R<E> {
+    fn region_fn(&mut self, decls: &[Decl], view: &[Markup], env: Env, param: Option<String>, narrow: Option<(String, Bind)>, row: Option<(&str, Kind)>) -> R<E> {
         let inner = self.new_env(Some(env));
         let mut pre = vec![];
         if let Some((n, b)) = narrow {
             pre.push(konst(b.js.clone(), id("__item")));
             self.set(inner, &n, b);
         }
-        if let Some(n) = bind_name {
-            self.set(inner, &n, val(mg(&n)));
+        if let Some((name, kind)) = row {
+            self.set(inner, name, bind(kind, mg(name)));
         }
         pre.append(&mut self.block(decls, view, inner, None, false)?);
         Ok(arrow_block(param.into_iter().map(P::Id).collect(), pre, false))
@@ -1901,9 +1909,20 @@ impl<'p> Gen<'p> {
                 el(JsxName::Ident("Show".into()), vec![("when".into(), AttrValue::Expr(when)), ("fallback".into(), AttrValue::Expr(call(fb, vec![])))], vec![Child::Expr(tf)], false)
             }
             MarkupKind::Mfor { name, xs, decls, body } => {
-                let b = self.region_fn(decls, body, env, Some(mg(name)), None, Some(name.clone()))?;
                 let each = self.expr(xs, env, &re)?;
-                el(JsxName::Ident("For".into()), vec![("each".into(), AttrValue::Expr(each))], vec![Child::Expr(b)], false)
+                let mut attrs = vec![("each".into(), AttrValue::Expr(each))];
+                let key = match &xs.k {
+                    ExprKind::Id(n) => self.lookup(env, n).and_then(|b| b.key),
+                    _ => None,
+                };
+                let kind = if let Some(key) = key {
+                    attrs.push(("keyed".into(), AttrValue::Expr(arrow(&["row"], E::Member(Box::new(id("row")), key, true)))));
+                    Kind::Acc
+                } else {
+                    Kind::Val
+                };
+                let b = self.region_fn(decls, body, env, Some(mg(name)), None, Some((name, kind)))?;
+                el(JsxName::Ident("For".into()), attrs, vec![Child::Expr(b)], false)
             }
             MarkupKind::Loading { on, fallback, decls, body } => {
                 let mut xs = vec![];

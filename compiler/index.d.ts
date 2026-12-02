@@ -18,6 +18,8 @@ export declare function app(entry: string, target?: string | undefined | null, m
 
 /** The editor projection and diagnostics for `file`, with its in-memory `content` overlaid on disk. */
 export declare function analyze(file: string, content: string, prelude: string): string
+/** The parser syntax tree as JSON text, using declaration syntax for paths ending in .d.rx. */
+export declare function parse(source: string, path: string): string
 
 /** The TypeScript declarations used by the editor projection. */
 export declare function projectionPrelude(): string
@@ -27,8 +29,10 @@ export declare function createSession(entry: string, target?: string | undefined
 export declare class CompilerSession {
   /** JSON text in app()'s format. */
   build(): string
-  /** JSON text containing changed modules, the current stylesheet, and removed module paths. */
-  update(path: string, text: string): string
+  /** JSON text containing changed modules, the current stylesheet, and removed module paths. Pass null to delete an input. */
+  update(path: string, text: string | null): string
+  /** Files read and resolution candidates tried, including missing files. */
+  inputs(): string[]
   /** Queries actually run in the last build or update. */
   stats(): SessionStats
 }

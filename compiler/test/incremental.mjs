@@ -1,9 +1,9 @@
 // bun ./test/incremental.mjs [sequences per size] [raw timing output]
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 const { app, createSession } = createRequire(import.meta.url)("../index.js");
 const sequences = Number(process.argv[2] ?? 1000);
@@ -11,7 +11,8 @@ const rawTimings = process.argv[3];
 const baseline = process.env.RX_BASELINE
   ? createRequire(import.meta.url)(process.env.RX_BASELINE).app
   : app;
-const dir = mkdtempSync(join(tmpdir(), "rx-incremental-"));
+const fixtureOut = process.env.RX_FIXTURE_OUT;
+const dir = fixtureOut ? resolve(fixtureOut) : mkdtempSync(join(tmpdir(), "rx-incremental-"));
 const entry = join(dir, "main.rx");
 const path = (name) => join(dir, name);
 const write = (name, source) => writeFileSync(path(name), source);
@@ -133,6 +134,10 @@ function focused() {
   step("external.d.rx", "export pure fn external(ref arg) instantiates\n");
   assert.equal(session.stats().parsed, 1);
   step("external.rx", "export fn external(arg) => arg + 3\n");
+  assert.ok(session.inputs().includes(path("external.d.rx")));
+  rmSync(path("external.rx"));
+  apply(current, JSON.parse(session.update("external.rx", null)));
+  assert.deepEqual(current, whole());
 
   // Adding an earlier stylesheet only changes the module that contains it.
   function view(name, styles) {
@@ -162,6 +167,28 @@ function focused() {
   assert.deepEqual(Object.keys(step("second.rx", second(false)).modules).sort(), [path("second.rx"), path("state.rx")]);
   assert.equal(session.stats().emitted, 2);
   console.log("focused graph / no-op / diagnostics / MO-9 / CSS / usage cutoff parity passed");
+}
+
+function pilot(root) {
+  const load = file => readFileSync(join(root, file), "utf8");
+  const counter = load("counter.rx");
+  const helper = load("double.rx");
+  write("main.rx", counter);
+  write("double.rx", helper);
+  const session = createSession(entry, ...options);
+  const current = build(session);
+  for (let edit = 1; edit <= 200; edit++) {
+    const [file, text] = edit % 2
+      ? ["double.rx", helper.replace("* 2", `* ${edit + 2}`)]
+      : ["main.rx", counter.replace("count := 0", `count := ${edit}`)];
+    assert.notEqual(text, edit % 2 ? helper : counter);
+    write(file, text);
+    const change = JSON.parse(session.update(file, text));
+    apply(current, change);
+    assert.deepEqual(current, whole());
+    assert.deepEqual(Object.keys(change.modules), [path(file)]);
+  }
+  console.log("pilot modules=2 edits=200 mismatches=0");
 }
 
 function run(size, seed) {
@@ -233,7 +260,14 @@ function stats(values) {
   return `${quantile(0.5)}/${quantile(0.9)}`;
 }
 
+if (fixtureOut) {
+  mkdirSync(dir, { recursive: true });
+  fixture(50, random(1));
+  process.exit(0);
+}
+
 try {
+  if (process.env.RX_PILOT) pilot(process.env.RX_PILOT);
   focused();
   for (const size of [10, 50]) {
     let edits = 0;

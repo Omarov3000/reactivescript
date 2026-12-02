@@ -401,13 +401,13 @@ fn skip_line(c: &mut Cursor) {
 
 /// MO-10b: what a primitive's result is — a reader (`ref T`, an accessor), an io function, a value; or a tuple or record
 /// of those (only the result and its parts are declared).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
     Ref,
     Fn,
     Value,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
 pub enum Shape {
     Part(Part),
     Items(Vec<Part>),
@@ -477,7 +477,7 @@ fn shape_of(t: &str) -> Shape {
 }
 
 /// MO-8: a declaration file (`api.d.rx`) for a JS module.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, Debug, Clone, PartialEq)]
 pub enum JsDecl {
     /// ret: the type text with `ref` taken out (for TY); MO-10: refs (ref parameters), shape (what the result is),
     /// instantiates (written, or inferred from a ref on either side)

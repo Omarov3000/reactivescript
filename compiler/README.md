@@ -74,7 +74,9 @@ SOLID_VITE_PLUGIN=../../solid-vite-plugin node test/vite.mjs   # every example a
 `app`. `session.build()` returns the same JSON text as `app`. The session
 keeps the files it reads and accepts edits with `session.update(path, text)`.
 An edit can use an absolute path or a path relative to the entry's directory.
-Edits stay in memory, so callers can compile unsaved source.
+Pass `null` to remove a file. Edits stay in memory, so callers can compile
+unsaved source. `session.inputs()` lists the paths read so far, including
+missing paths tried during import resolution.
 
 Each successful update returns JSON with the entry, changed `modules`, the
 full `css` stylesheet, and a `removed` list of module paths. On diagnostics
@@ -92,9 +94,10 @@ What happens to a `.rx` module in Vite:
 - **Entries find themselves.** JavaScript imports only a program's entry,
   whose default export mounts the app; a dependency is a factory over the
   app (09 MO-1b) that only `.rx` imports. So an `.rx` module imported
-  plainly is an entry. The program is checked and compiled whole from it
-  (CP-2), once per target and again after a change to one of its files.
-  Dependencies are imported as `./x.rx?rx-dep` and served from the build of
+  plainly is an entry. One compiler session per entry and target checks and
+  compiles the graph (CP-2). In dev, an `.rx` edit updates the session and Vite
+  receives the modules whose outputs changed.
+  Dependencies are imported as `./x.rx?rx-dep` and served from the session of
   a program that contains them; a module two programs share is one module
   (CP-4b `module`). A failed check fails the transform with the checker's
   diagnostics.
@@ -107,8 +110,7 @@ What happens to a `.rx` module in Vite:
 The app mounts a program with `createApp` from `@reactivescript/runtime`
 (`../runtime`, CP-4a), as the examples do.
 
-Not yet: hot updates of `.rx` modules are untested; server rendering in Vite
-needs a request-scoped app for server functions to run in.
+Server rendering in Vite needs a request-scoped app for server functions to run in.
 
 ### Releasing
 

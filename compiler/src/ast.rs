@@ -4,7 +4,7 @@
 
 use serde_json::{json, Map, Value};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, Debug, Clone, PartialEq)]
 pub enum Lit {
     Undefined,
     Null,
@@ -13,20 +13,20 @@ pub enum Lit {
     Str(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, Debug, Clone)]
 pub enum TplPart {
     Str(String),
     Expr(Expr),
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, Debug, Clone)]
 pub enum Field {
     Kv { key: String, v: Expr },
     Spread(Expr),
 }
 
 /// A byte range of the `.rx` source (`start..end`). `Span::NONE` (0..0) marks a node the compiler made, not the parser.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(serde::Serialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Span {
     pub start: u32,
     pub end: u32,
@@ -49,7 +49,7 @@ impl Span {
 }
 
 /// An expression and where it was written.
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, Debug, Clone)]
 pub struct Expr {
     pub k: ExprKind,
     pub span: Span,
@@ -64,7 +64,7 @@ impl Expr {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, Debug, Clone)]
 pub enum ExprKind {
     Lit(Lit),
     Id(String),
@@ -102,13 +102,13 @@ pub enum ExprKind {
     ServerFn { params: Vec<String>, ptypes: Vec<Option<String>>, ret: Option<String>, body: Vec<Stmt> },
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, Debug, Clone)]
 pub enum PathSeg {
     Name(String),
     Expr(Expr),
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, Debug, Clone)]
 pub struct Target {
     pub name: String,
     pub path: Vec<PathSeg>,
@@ -122,13 +122,13 @@ impl Target {
 }
 
 /// A statement and where it was written.
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, Debug, Clone)]
 pub struct Stmt {
     pub k: StmtKind,
     pub span: Span,
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, Debug, Clone)]
 pub enum StmtKind {
     Write { target: Target, e: Expr },
     Let { name: String, e: Expr, ty: Option<String> },
@@ -165,14 +165,14 @@ impl StmtKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, Debug, Clone)]
 pub struct Param {
     pub name: String,
     pub r#ref: bool,
     pub ty: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Server,
     Client,
@@ -186,13 +186,13 @@ impl Side {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, Debug, Clone)]
 pub struct ImportName {
     pub name: String,
     pub alias: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, Debug, Clone)]
 pub enum Decl {
     Source { name: String, init: Expr, line: usize, span: Span, question: bool, ty: Option<String>, exported: bool, key: Option<String> },
     Eq { name: String, e: Expr, line: usize, span: Span, deferred: bool, key: Option<String>, ty: Option<String>, exported: bool },
@@ -318,7 +318,7 @@ impl Decl {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, Debug, Clone)]
 pub struct Attr {
     pub name: String,
     pub e: Expr,
@@ -326,7 +326,7 @@ pub struct Attr {
     pub span: Span,
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, Debug, Clone)]
 pub enum MarkupKind {
     El { tag: String, attrs: Vec<Attr>, children: Vec<Markup> },
     Read(Expr),
@@ -343,14 +343,14 @@ pub enum MarkupKind {
     Portal { to: Option<Expr>, decls: Vec<Decl>, body: Vec<Markup> },
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, Debug, Clone)]
 pub struct Markup {
     pub kind: MarkupKind,
     pub line: Option<usize>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize, Debug, Clone)]
 pub struct Program {
     pub decls: Vec<Decl>,
     pub view: Vec<Markup>,

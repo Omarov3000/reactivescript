@@ -250,16 +250,25 @@ impl Session {
         self.compile(false).unwrap_or_else(|error| error)
     }
 
+    /// Files and resolution candidates read by this session, including missing files.
+    pub fn inputs(&self) -> Vec<String> {
+        self.files.0.borrow().keys().cloned().collect()
+    }
+
     pub fn update(&mut self, path: &str, text: String) -> Value {
+        self.update_input(path, Some(text))
+    }
+
+    pub(crate) fn update_input(&mut self, path: &str, text: Option<String>) -> Value {
         self.stats = SessionStats::default();
         let path = path.replace('\\', "/");
         let absolute = path.starts_with('/') || path.as_bytes().get(1) == Some(&b':');
         let path = if absolute { path } else { join_path(&self.entry, &path) };
-        if self.files.read(&path).as_deref() != Some(&text) {
+        if self.files.read(&path) != text {
             self.revision += 1;
-            self.files.0.get_mut().insert(path.clone(), Some(text.clone()));
+            self.files.0.get_mut().insert(path.clone(), text.clone());
             self.parsed.remove(&path);
-            if !self.replace_body(&path, text) {
+            if !text.is_some_and(|text| self.replace_body(&path, text)) {
                 self.load_dirty = true;
             }
         }
