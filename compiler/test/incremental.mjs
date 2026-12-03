@@ -122,7 +122,7 @@ function focused() {
   assert.deepEqual(step("main.rx", onlyQ).removed, [path("p.rx")]);
   const noOp = step("main.rx", onlyQ);
   assert.deepEqual(noOp.modules, {});
-  assert.deepEqual(session.stats(), { parsed: 0, checked: 0, usage: 0, emitted: 0 });
+  assert.deepEqual(session.stats(), { parsed: 0, checked: 0, emitted: 0 });
   rejectThenRecover("export source");
   rejectThenRecover('import { unknown } from "./q.rx"\n' + onlyQ);
   rejectThenRecover('import { unknown } from "./missing.rx"\n' + onlyQ);
@@ -158,7 +158,10 @@ function focused() {
   // Either importer can keep the dependency's lowering context unchanged.
   write("fetch.js", "export async function load() { return { a: 1 }; }\n");
   write("state.rx", 'import pure { load } from "./fetch.js"\nexport source state = await load() -> { a: 0 }\n');
-  const second = (keyed) => consumer(keyed).replace("component Status", "component Second");
+  const second = (keyed) => consumer(keyed)
+    .replace("component Status", "component Second")
+    .replace("import { state }", "import { state as observed }")
+    .replace("pending? state", "pending? observed");
   write("status.rx", consumer(true));
   write("second.rx", second(true));
   step("main.rx", 'import { Status } from "./status.rx"\nimport { Second } from "./second.rx"\nexport default component App() {\n  <main><Status /><Second /></main>\n}');
@@ -242,7 +245,6 @@ function run(size, seed) {
     const stats = session.stats();
     assert.equal(stats.emitted, expected.length, `${size} modules, seed ${seed}, edit ${edits} (${kind})`);
     assert.equal(stats.parsed, 1);
-    assert.equal(stats.usage, 1);
     assert.equal(stats.checked, kind === "signature" ? expected.length : 1);
     assert.deepEqual(Object.keys(change.modules).sort(), expected.map(path).sort());
     if (kind === "usage") assert.ok(current.modules[path("state.rx")].code.includes(`structured: ${keyed}`));

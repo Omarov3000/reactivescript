@@ -4,17 +4,15 @@
 //! `const`. Names are mangled (`v$x` the value or accessor, `w$x` a source's writer, `p$x` a companion `pre` memo). The
 //! module is a tree (`js.rs`), never text (CP-3).
 
-use crate::check::Guesses;
 use crate::ast::{Decl, Expr, ExprKind, Lit, Markup, MarkupKind, PathSeg, Program, Span, Stmt, StmtKind};
 use crate::awaits::{inner_catches, is_handler, non_tail_awaits, view_readers};
-use crate::check::{children, unwrap_server, Node, HOST_GLOBALS, PURE_GLOBALS};
+use crate::check::{children, imported_paths, unwrap_server, BindingNeeds, ModuleNeeds, Node, HOST_GLOBALS, PURE_GLOBALS};
 use crate::js::*;
 use crate::modules::ModuleSet;
 use crate::parse::{JsDecl, Part, Shape as FShape};
 use crate::signature::ExportSig;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::Value;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,96 +103,51 @@ fn reactive() -> Ctx {
     Ctx::default()
 }
 
-// ---------------------------------------------------------------- usage analysis (the oracle's walkers, at compile time)
-#[derive(Default, PartialEq, Eq)]
-pub(crate) struct Usage {
-    /// Scenario statements injected from outside the program have no lexical binding.
-    harness_guesses: HashSet<String>,
-    paths: HashSet<String>,
-    prev_of: HashSet<String>,
-    /// plain writes (not guesses): a question source that is guessed by path and written plainly lowers to a layer over a writable truth
-    plain: HashSet<String>,
-}
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum UsageKind {
-    Path,
-    Prev,
-    Plain,
-}
-
-impl Usage {
-    pub(crate) fn of(program: &Program) -> Self {
-        usage(&[program], &[])
-    }
-    pub(crate) fn extend(&mut self, other: &Self) {
-        self.paths.extend(other.paths.iter().cloned());
-        self.prev_of.extend(other.prev_of.iter().cloned());
-        self.plain.extend(other.plain.iter().cloned());
-    }
-    fn has(&self, kind: UsageKind, name: &str) -> bool {
-        match kind {
-            UsageKind::Path => &self.paths,
-            UsageKind::Prev => &self.prev_of,
-            UsageKind::Plain => &self.plain,
-        }.contains(name)
-    }
-}
-
-/// Record the remaining name-based lookups so a changed usage only invalidates modules that read it.
-#[derive(Default)]
-pub(crate) struct UsageReads(HashMap<(UsageKind, String), bool>);
-
-impl UsageReads {
-    pub(crate) fn matches(&self, usage: &Usage) -> bool {
-        self.0.iter().all(|((kind, name), value)| usage.has(*kind, name) == *value)
-    }
-}
-
-fn usage(programs: &[&Program], extra: &[Vec<Stmt>]) -> Usage {
-    let mut u = Usage::default();
-    fn walk(x: &Value, self_name: Option<&str>, u: &mut Usage, harness: bool) {
+// The injected scenario statements have no lexical module. Their targets are harness names.
+fn harness_needs(extra: &[Vec<Stmt>]) -> HashMap<String, BindingNeeds> {
+    fn walk(x: &Value, out: &mut HashMap<String, BindingNeeds>) {
         match x {
-            Value::Array(xs) => xs.iter().for_each(|y| walk(y, self_name, u, harness)),
+            Value::Array(xs) => xs.iter().for_each(|x| walk(x, out)),
             Value::Object(o) => {
-                let k = o.get("k").and_then(Value::as_str);
-                let target = o.get("target");
-                let tname = || target.and_then(|t| t["name"].as_str()).unwrap_or_default().to_string();
-                if harness && k == Some("optimistic") {
-                    u.harness_guesses.insert(tname());
-                }
-                if k == Some("write") && !target.and_then(|t| t["ctx"].as_bool()).unwrap_or(false) {
-                    u.plain.insert(tname());
-                }
-                if (k == Some("write") || harness && k == Some("optimistic")) && target.and_then(|t| t["path"].as_array()).is_some_and(|p| !p.is_empty()) {
-                    u.paths.insert(tname());
-                }
-                if k == Some("pending") && matches!(o["e"]["k"].as_str(), Some("member" | "index")) {
-                    let mut y = &o["e"];
-                    while matches!(y["k"].as_str(), Some("member" | "index")) {
-                        y = &y["o"];
+                match x["k"].as_str() {
+                    Some(op @ ("optimistic" | "write")) if x["target"]["ctx"].as_bool() != Some(true) => {
+                        if let Some(name) = x["target"]["name"].as_str() {
+                            let needs = out.entry(name.into()).or_default();
+                            needs.guess |= op == "optimistic";
+                            needs.plain |= op == "write";
+                            needs.path |= x["target"]["path"].as_array().is_some_and(|p| !p.is_empty());
+                        }
                     }
-                    if y["k"] == "id" {
-                        u.paths.insert(y["name"].as_str().unwrap().to_string());
+                    Some("pending") if matches!(x["e"]["k"].as_str(), Some("member" | "index")) => {
+                        let mut root = &x["e"];
+                        while matches!(root["k"].as_str(), Some("member" | "index")) {
+                            root = &root["o"];
+                        }
+                        if root["k"] == "id" {
+                            out.entry(root["name"].as_str().unwrap().into()).or_default().path = true;
+                        }
                     }
+                    Some("pre") => {
+                        if let Some(name) = x["name"].as_str() {
+                            out.entry(name.into()).or_default().prev = true;
+                        }
+                    }
+                    _ => {}
                 }
-                if k == Some("pre") && o["name"].as_str() != self_name {
-                    u.prev_of.insert(o["name"].as_str().unwrap().to_string());
-                }
-                let next = if matches!(k, Some("eq" | "source")) { o["name"].as_str() } else { self_name };
                 for v in o.values() {
-                    walk(v, next, u, harness);
+                    walk(v, out);
                 }
             }
             _ => {}
         }
     }
-    for p in programs {
-        walk(&p.to_json(), None, &mut u, false);
-    }
+    let mut needs = HashMap::new();
     for ss in extra {
-        walk(&Value::Array(ss.iter().map(|s| s.to_json()).collect()), None, &mut u, true);
+        for s in ss {
+            walk(&s.to_json(), &mut needs);
+        }
     }
-    u
+    needs
 }
 /// Free names of an expression, for ordering declarations (JS consts have a temporal dead zone; memos compute eagerly).
 fn deps(e: &Value, self_name: &str, out: &mut IndexSet<String>) {
@@ -241,17 +194,17 @@ pub struct Compiled {
 /// 09 MO-1: one ES module per `.rx` module. A dependency's module is a factory over the app (`__rt.module` runs it once per
 /// app, the first time an importer instantiates — inside the mounted root, so its state is owned there); the entry's is
 /// `main`. `extra`: statements the program does not hold that run against it (a scenario's handler rows), for usage only.
-pub fn compile_modules(set: &ModuleSet, guessed: &IndexMap<String, Guesses>, extra: &[Vec<Stmt>]) -> R<Compiled> {
-    compile_linked(set, guessed, extra, false, Target::Dom)
+pub fn compile_modules(set: &ModuleSet, needs: &IndexMap<String, ModuleNeeds>, extra: &[Vec<Stmt>]) -> R<Compiled> {
+    compile_linked(set, needs, extra, false, Target::Dom)
 }
 
 /// `compile_modules`, with each module importing its dependencies by their `.rx` paths (relative to the importer) when
 /// `by_source`, as a bundler resolves them, rather than as the sibling `.mjs` files `compile_modules` names.
-pub fn compile_linked(set: &ModuleSet, guessed: &IndexMap<String, Guesses>, extra: &[Vec<Stmt>], by_source: bool, target: Target) -> R<Compiled> {
-    let programs: Vec<&Program> = set.order.iter().map(|p| &set.programs[p]).collect();
-    let usage = usage(&programs, extra);
-    let empty = Guesses::new();
-    let mut g = Gen::new(&usage, set, &empty);
+pub fn compile_linked(set: &ModuleSet, needs: &IndexMap<String, ModuleNeeds>, extra: &[Vec<Stmt>], by_source: bool, target: Target) -> R<Compiled> {
+    let harness = harness_needs(extra);
+    let imported = imported_paths(needs.values());
+    let empty = ModuleNeeds::default();
+    let mut g = Gen::new(set, &harness, &empty, None);
     g.by_source = by_source;
     g.target = target;
     let mut files = IndexMap::new();
@@ -259,7 +212,8 @@ pub fn compile_linked(set: &ModuleSet, guessed: &IndexMap<String, Guesses>, extr
     let mut module_css = IndexMap::new();
     for path in &set.order {
         let p = &set.programs[path];
-        g.guessed = &guessed[path];
+        g.needs = &needs[path];
+        g.imported_paths = imported.get(path);
         let css0 = g.css.len();
         let body = g.module(path, p).map_err(|e| e.at(path, 1, "module"))?;
         module_css.insert(g.out(path), g.css[css0..].join("\n"));
@@ -341,31 +295,30 @@ pub(crate) struct EmittedModule {
     pub(crate) code: String,
     pub(crate) map: Option<String>,
     pub(crate) css: Vec<String>,
-    pub(crate) usage: UsageReads,
     pub(crate) counters: Counters,
 }
 
 pub(crate) fn emit_module(
-    set: &ModuleSet, path: &str, usage: &Usage, start: Counters, target: Target, module_name: &str,
-    spa: bool, guessed: &Guesses,
+    set: &ModuleSet, path: &str, start: Counters, target: Target, module_name: &str,
+    spa: bool, needs: &ModuleNeeds, imported: Option<&HashSet<String>>,
 ) -> Result<EmittedModule, String> {
-    let mut g = Gen::new(usage, set, guessed);
+    let harness = HashMap::new();
+    let mut g = Gen::new(set, &harness, needs, imported);
     g.by_source = true;
     g.target = target;
-    g.usage_reads = Some(RefCell::new(UsageReads::default()));
     g.counters = start;
     let body = g.module(path, &set.programs[path]).map_err(|e| e.at(path, 1, "module").0)?;
     let lowered = lower_view(&body, path, target, module_name, Some((path, &set.sources[path])), spa)?;
     Ok(EmittedModule {
         code: lowered.code, map: lowered.map, css: g.css,
-        usage: g.usage_reads.unwrap().into_inner(), counters: g.counters.delta(start),
+        counters: g.counters.delta(start),
     })
 }
 
 struct Gen<'p> {
-    u: &'p Usage,
-    guessed: &'p Guesses,
-    usage_reads: Option<RefCell<UsageReads>>,
+    harness: &'p HashMap<String, BindingNeeds>,
+    needs: &'p ModuleNeeds,
+    imported_paths: Option<&'p HashSet<String>>,
     set: &'p ModuleSet,
     file: String,
     /// Modules imported by source path, for a bundler (`compile_linked`), not as sibling `.mjs` files.
@@ -399,11 +352,11 @@ impl<'p> Gen<'p> {
     fn js_import(&self, from: &str) -> bool {
         !from.starts_with('.') || (self.by_source && !from.ends_with("/api"))
     }
-    fn new(u: &'p Usage, set: &'p ModuleSet, guessed: &'p Guesses) -> Self {
+    fn new(set: &'p ModuleSet, harness: &'p HashMap<String, BindingNeeds>, needs: &'p ModuleNeeds, imported_paths: Option<&'p HashSet<String>>) -> Self {
         Gen {
-            u,
-            guessed,
-            usage_reads: None,
+            harness,
+            needs,
+            imported_paths,
             set,
             file: "main.rx".into(),
             by_source: false,
@@ -421,20 +374,15 @@ impl<'p> Gen<'p> {
             frames: vec![],
         }
     }
-    fn uses(&self, kind: UsageKind, name: &str) -> bool {
-        let has = self.u.has(kind, name);
-        if let Some(reads) = &self.usage_reads {
-            reads.borrow_mut().0.insert((kind, name.to_owned()), has);
+    fn binding_needs(&self, d: &Decl, name: &str) -> BindingNeeds {
+        let local = self.needs.local.get(&d.span().start).copied().unwrap_or_default();
+        let harness = self.harness.get(name).copied().unwrap_or_default();
+        BindingNeeds {
+            guess: local.guess || harness.guess,
+            path: local.path || harness.path || (d.exported() && self.imported_paths.is_some_and(|paths| paths.contains(name))),
+            prev: local.prev || harness.prev,
+            plain: local.plain || harness.plain,
         }
-        has
-    }
-
-    fn has_guess(&self, d: &Decl, name: &str) -> bool {
-        self.guessed.contains_key(&d.span().start) || self.u.harness_guesses.contains(name)
-    }
-
-    fn has_path(&self, d: &Decl, name: &str) -> bool {
-        self.uses(UsageKind::Path, name) || self.guessed.get(&d.span().start).copied().unwrap_or(false)
     }
 
     fn at_span(&self, error: CompileError, span: Span, construct: &str) -> CompileError {
@@ -860,7 +808,7 @@ impl<'p> Gen<'p> {
                     let mut b = bind(Kind::Src, mg(name));
                     b.key = key.clone();
                     b.w = Some(format!("w${name}"));
-                    b.prev = self.uses(UsageKind::Prev, name).then(|| format!("p${name}"));
+                    b.prev = self.binding_needs(d, name).prev.then(|| format!("p${name}"));
                     self.set(env, name, b);
                 }
                 // SF-1d: a server fn, not an accessor
@@ -879,7 +827,7 @@ impl<'p> Gen<'p> {
                     if self.guessed_eq(d, name, e, *deferred) {
                         b.w = Some(format!("w${name}"));
                     }
-                    b.prev = self.uses(UsageKind::Prev, name).then(|| format!("p${name}"));
+                    b.prev = self.binding_needs(d, name).prev.then(|| format!("p${name}"));
                     self.set(env, name, b);
                 }
                 _ => {}
@@ -1210,7 +1158,7 @@ impl<'p> Gen<'p> {
                     x = rtc("copySourceRoot", vec![x]);
                 }
                 let mut args = vec![str(name.clone()), rtc("untrack", vec![thunk(x)])];
-                let guessed = self.has_guess(d, name);
+                let guessed = self.binding_needs(d, name).guess;
                 if guessed || key.is_some() {
                     args.push(E::Bool(guessed));
                 }
@@ -1224,7 +1172,8 @@ impl<'p> Gen<'p> {
             }
             Decl::Source { name, init, key, .. } => {
                 let lv = self.loading_value(init, env)?;
-                let mode = obj(vec![("optimistic", E::Bool(self.has_guess(d, name))), ("structured", E::Bool(self.has_path(d, name))), ("record", E::Bool(matches!(init.k, ExprKind::Rec(_)))), ("plain", E::Bool(self.uses(UsageKind::Plain, name)))]);
+                let needs = self.binding_needs(d, name);
+                let mode = obj(vec![("optimistic", E::Bool(needs.guess)), ("structured", E::Bool(needs.path)), ("record", E::Bool(matches!(init.k, ExprKind::Rec(_)))), ("plain", E::Bool(needs.plain))]);
                 let x = self.expr(init, env, &Ctx { tail: true, self_: Some(name.clone()), ..Ctx::default() })?;
                 let mut args = vec![str(name.clone()), arrow(&["__prev"], x), lv, mode];
                 if let Some(k) = key {
@@ -1240,7 +1189,7 @@ impl<'p> Gen<'p> {
                 let lv = self.loading_value(e, env)?;
                 // ST-4a: a key applies at any depth (Solid's); a record result is the store's root, its keyed lists inside it
                 let record = matches!(e.k, ExprKind::Rec(_));
-                let mode = obj(vec![("optimistic", E::Bool(true)), ("structured", E::Bool(key.is_some() || self.has_path(d, name))), ("derived", E::Bool(true)), ("record", E::Bool(record))]);
+                let mode = obj(vec![("optimistic", E::Bool(true)), ("structured", E::Bool(key.is_some() || self.binding_needs(d, name).path)), ("derived", E::Bool(true)), ("record", E::Bool(record))]);
                 let x = self.expr(e, env, &Ctx { tail: true, self_: Some(name.clone()), ..Ctx::default() })?;
                 let mut args = vec![str(name.clone()), arrow(&["__prev"], x), lv, mode];
                 if let Some(k) = key {
@@ -1959,7 +1908,7 @@ impl<'p> Gen<'p> {
     /// A region's body as a child: its declarations, then its view (a function body, so it is owned where it is called).
     /// An equation a guess sits over (AC-3): not deferred, not a draft, not a wrapped server fn.
     fn guessed_eq(&self, d: &Decl, name: &str, e: &Expr, deferred: bool) -> bool {
-        !deferred && !matches!(&e.k, ExprKind::Draft { .. }) && unwrap_server(e).is_none() && self.has_guess(d, name)
+        !deferred && !matches!(&e.k, ExprKind::Draft { .. }) && unwrap_server(e).is_none() && self.binding_needs(d, name).guess
     }
     fn region_fn(&mut self, decls: &[Decl], view: &[Markup], env: Env, param: Option<String>, narrow: Option<(String, Bind)>, row: Option<(&str, Kind)>) -> R<E> {
         let inner = self.new_env(Some(env));

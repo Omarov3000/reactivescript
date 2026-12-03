@@ -38,7 +38,7 @@ pub fn app(entry: &str, target: Target, module_name: &str, spa: bool) -> Value {
         if !checked.diags.is_empty() {
             return Err(diagnostics(entry, &checked.diags));
         }
-        let out = compile_linked(&set, &checked.guessed, &[], true, target).map_err(|e| compile_error(e.0))?;
+        let out = compile_linked(&set, &checked.needs, &[], true, target).map_err(|e| compile_error(e.0))?;
         let mut modules = Map::new();
         for (name, module) in &out.files {
             let path = &out.paths[name];

@@ -39,6 +39,5 @@ export declare class CompilerSession {
 export interface SessionStats {
   parsed: number
   checked: number
-  usage: number
   emitted: number
 }

@@ -122,7 +122,7 @@ fn lower_one(r: &Value) -> Value {
     }
     // a handler row that does not parse runs nothing (ref/compile/run.ts)
     let extra: Vec<_> = r["extra"].as_array().map(|xs| xs.iter().map(|x| parse_stmts(x.as_str().unwrap()).unwrap_or_default()).collect()).unwrap_or_default();
-    let out = match compile_modules(&set, &checked.guessed, &extra) {
+    let out = match compile_modules(&set, &checked.needs, &extra) {
         Ok(o) => o,
         Err(e) => return json!({ "compileError": e.0 }),
     };
@@ -287,7 +287,7 @@ fn main() {
             if !checked.diags.is_empty() {
                 std::process::exit(1);
             }
-            let out = compile_linked(&set, &checked.guessed, &[], false, target).unwrap_or_else(|e| {
+            let out = compile_linked(&set, &checked.needs, &[], false, target).unwrap_or_else(|e| {
                 eprintln!("{}", e.0);
                 std::process::exit(1);
             });

@@ -216,6 +216,7 @@ struct CtxInfo {
 struct Sym<'a> {
     kind: SymKind,
     binding_start: Option<u32>,
+    imported_binding: Option<(String, String)>,
     name: String,
     region: RId,
     line: i64,
@@ -264,6 +265,7 @@ impl<'a> Sym<'a> {
         Sym {
             kind,
             binding_start: None,
+            imported_binding: None,
             name: name.to_string(),
             region,
             line,
@@ -315,6 +317,7 @@ struct Ctx {
     server: bool,
     host: bool,
     event: bool,
+    previous_self: Option<SId>,
 }
 impl Ctx {
     fn reactive() -> Ctx {
@@ -948,10 +951,46 @@ pub struct Opts<'a> {
     pub spa: bool,
 }
 
-pub type Guesses = HashMap<u32, bool>;
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BindingNeeds {
+    pub guess: bool,
+    pub path: bool,
+    pub prev: bool,
+    pub plain: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct ModuleNeeds {
+    pub(crate) local: HashMap<u32, BindingNeeds>,
+    pub(crate) imported_paths: HashSet<(String, String)>,
+}
+
+/// Imported reads refer to a particular module export, including when locally renamed.
+pub(crate) fn imported_paths<'a>(modules: impl Iterator<Item = &'a ModuleNeeds>) -> HashMap<String, HashSet<String>> {
+    let mut paths: HashMap<String, HashSet<String>> = HashMap::new();
+    for (module, export) in modules.flat_map(|needs| &needs.imported_paths) {
+        paths.entry(module.clone()).or_default().insert(export.clone());
+    }
+    paths
+}
+
+/// `pending? x.a[i]` needs the field-addressable representation of `x`.
+pub(crate) fn path_root(e: &Expr) -> Option<&str> {
+    let mut root = match &e.k {
+        ExprKind::Member { o, .. } | ExprKind::Index { o, .. } => &**o,
+        _ => return None,
+    };
+    loop {
+        match &root.k {
+            ExprKind::Member { o, .. } | ExprKind::Index { o, .. } => root = o,
+            ExprKind::Id(name) => return Some(name),
+            _ => return None,
+        }
+    }
+}
 
 pub struct Checker<'a> {
-    pub(crate) guessed: Guesses,
+    pub(crate) needs: ModuleNeeds,
     /// AC-1g: local type aliases of a plain value
     scalar_aliases: HashSet<String>,
     /// MO-10d: CN-3e asks what may hold, where a foreign reader counts (R-8 asks what may be absent, where it does not)
@@ -1004,7 +1043,7 @@ pub struct CheckResult {
     pub diags: Vec<Diagnostic>,
     pub sig: ModSig,
     pub model: serde_json::Value,
-    guessed: Guesses,
+    needs: ModuleNeeds,
 }
 
 pub fn check_with_signature(p: &Program, opts: Opts) -> CheckResult {
@@ -1013,29 +1052,29 @@ pub fn check_with_signature(p: &Program, opts: Opts) -> CheckResult {
     c.run(p);
     let sig = c.signature(p);
     let model = c.build_model(&file);
-    CheckResult { diags: c.diags, sig, model, guessed: c.guessed }
+    CheckResult { diags: c.diags, sig, model, needs: c.needs }
 }
 
 pub struct Checked {
     pub diags: Vec<Diagnostic>,
     pub sigs: IndexMap<String, ModSig>,
     pub models: IndexMap<String, serde_json::Value>,
-    pub guessed: IndexMap<String, Guesses>,
+    pub needs: IndexMap<String, ModuleNeeds>,
 }
 /// CN-4b / MO-3: check every module of a program, dependencies first, each against its imports' signatures only.
 pub fn check_modules(set: &ModuleSet, spa: bool) -> Checked {
     let mut sigs: IndexMap<String, ModSig> = set.signatures.clone();
     let mut diags = set.diags.clone();
     let mut models = IndexMap::new();
-    let mut guessed = IndexMap::new();
+    let mut needs = IndexMap::new();
     for path in &set.order {
         let r = check_with_signature(&set.programs[path], Opts { sigs: &sigs, file: Some(path.clone()), declarations: &set.declarations, spa });
         diags.extend(r.diags);
         sigs.insert(path.clone(), r.sig);
         models.insert(path.clone(), r.model);
-        guessed.insert(path.clone(), r.guessed);
+        needs.insert(path.clone(), r.needs);
     }
-    Checked { diags, sigs, models, guessed }
+    Checked { diags, sigs, models, needs }
 }
 
 impl<'a> Checker<'a> {
@@ -1057,7 +1096,7 @@ impl<'a> Checker<'a> {
             apps: vec![],
             actions: vec![],
             scalar_aliases: HashSet::new(),
-            guessed: Guesses::new(),
+            needs: ModuleNeeds::default(),
             provisions: vec![],
             import_syms: HashSet::new(),
             later: vec![],
@@ -1469,12 +1508,14 @@ impl<'a> Checker<'a> {
                     let mut s = Sym::new(SymKind::Source, alias, region, line);
                     s.question = *question;
                     s.imported = Some(from.clone());
+                    s.imported_binding = Some((resolved.as_ref().unwrap().clone(), name.clone()));
                     s.rows = Some(RowsT::Fixed(set(rows)));
                     s.fails_t = Some(FailsT::Fixed(set(fails)));
                     s
                 }
                 ExportSig::Eq { rows, fails, io } => {
                     let mut s = Sym::new(SymKind::Eq, alias, region, line);
+                    s.imported_binding = Some((resolved.as_ref().unwrap().clone(), name.clone()));
                     s.io = *io;
                     s.rows = Some(RowsT::Fixed(set(rows)));
                     s.fails_t = Some(FailsT::Fixed(set(fails)));
@@ -1868,7 +1909,8 @@ impl<'a> Checker<'a> {
             }
             Decl::Source { name, init, question, ty, .. } => {
                 if *question {
-                    self.comp("question", env, Some(name.clone()), None, |c| c.expr(init, env, reactive, None));
+                    let c2 = Ctx { previous_self: self.lookup(env, name), ..reactive };
+                    self.comp("question", env, Some(name.clone()), None, |c| c.expr(init, env, c2, None));
                     self.row_check(name, ty.as_deref(), env);
                     return;
                 }
@@ -1917,7 +1959,8 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                self.comp(kind, env, Some(name.clone()), None, |c| c.expr(e, env, reactive, None));
+                let c2 = Ctx { previous_self: self.lookup(env, name), ..reactive };
+                self.comp(kind, env, Some(name.clone()), None, |c| c.expr(e, env, c2, None));
                 self.row_check(name, ty.as_deref(), env);
             }
             Decl::Provide { name, e, .. } => {
@@ -2269,6 +2312,11 @@ impl<'a> Checker<'a> {
                 let s = self.resolve(name, env, ctx);
                 if let Some(s) = s {
                     self.read(s, ctx, true, None);
+                    if Some(s) != ctx.previous_self {
+                        if let Some(start) = self.syms[s].binding_start {
+                            self.needs.local.entry(start).or_default().prev = true;
+                        }
+                    }
                     if !self.syms[s].kind.reactive() {
                         self.err("PRE_OF_NON_REACTIVE", "C-2", format!("pre of {}, which is not reactive", name));
                     }
@@ -2297,6 +2345,15 @@ impl<'a> Checker<'a> {
                 self.model.snap -= 1;
             }
             ExprKind::Latest(x) | ExprKind::Pending(x) => {
+                if matches!(&e.k, ExprKind::Pending(_)) {
+                    if let Some(s) = path_root(x).and_then(|name| self.lookup(env, name)) {
+                        if let Some(start) = self.syms[s].binding_start {
+                            self.needs.local.entry(start).or_default().path = true;
+                        } else if let Some(binding) = &self.syms[s].imported_binding {
+                            self.needs.imported_paths.insert(binding.clone());
+                        }
+                    }
+                }
                 let save = self.model.probe;
                 self.model.probe = Some(if matches!(&e.k, ExprKind::Latest(_)) { "latest" } else { "pending" });
                 self.expr(x, env, ctx, None);
@@ -2648,11 +2705,11 @@ impl<'a> Checker<'a> {
                         self.model.write(tsym, op, !target.path.is_empty());
                         if let Some(t) = tsym {
                             let k = self.syms[t].kind;
-                            if op == "optimistic" {
-                                if let Some(start) = self.syms[t].binding_start {
-                                    let path = self.guessed.entry(start).or_default();
-                                    *path |= !target.path.is_empty();
-                                }
+                            if let Some(start) = self.syms[t].binding_start {
+                                let needs = self.needs.local.entry(start).or_default();
+                                needs.path |= !target.path.is_empty();
+                                needs.guess |= op == "optimistic";
+                                needs.plain |= op == "write";
                             }
                             // AC-3: a guess may sit over an equation (Solid's createOptimistic(fn)); it is not a write of the truth
                             let guessable = op == "optimistic" && k == SymKind::Eq && self.syms[t].eq_decl.is_some() && !self.syms[t].param && self.syms[t].imported.is_none();

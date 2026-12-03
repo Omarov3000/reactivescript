@@ -1,15 +1,15 @@
 //! An app compilation session. The loader and emitter still determine the same graph order and generated names as app().
 use crate::app::{compile_error, diagnostics, parse_diagnostics, read_disk};
 use crate::ast::{Decl, Program, Side};
-use crate::check::{check_modules, Checker, Diagnostic, Opts};
-use crate::emit::{compile_linked, emit_module, import_binding, Counters, ImportBinding, Target, Usage, UsageReads};
+use crate::check::{check_modules, imported_paths, Checker, Diagnostic, ModuleNeeds, Opts};
+use crate::emit::{compile_linked, emit_module, import_binding, Counters, ImportBinding, Target};
 use crate::modules::{join_path, load_with_parser, ModuleParser, ModuleSet};
 use crate::parse::{parse_declarations, parse_program, JsDecl, ParseError};
 use crate::signature::{parse_signature, ModSig};
 use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[cfg_attr(feature = "node", napi_derive::napi(object))]
@@ -17,7 +17,6 @@ use std::sync::Arc;
 pub struct SessionStats {
     pub parsed: u32,
     pub checked: u32,
-    pub usage: u32,
     pub emitted: u32,
 }
 
@@ -67,7 +66,6 @@ fn reuse_resolutions(old: &Program, new: &mut Program) -> bool {
 #[derive(Default)]
 struct Module {
     revision: u64,
-    usage: Usage,
     imports: Vec<(String, Vec<String>)>,
     declarations: Vec<String>,
     checked: Option<Checked>,
@@ -78,7 +76,7 @@ struct Checked {
     source: u64,
     imports: Vec<u64>,
     diags: Vec<Diagnostic>,
-    guessed: crate::check::Guesses,
+    needs: ModuleNeeds,
 }
 
 struct Emission {
@@ -88,8 +86,7 @@ struct Emission {
     graph: u64,
     dependency_sources: Vec<u64>,
     bindings: Vec<(usize, Vec<ImportBinding>)>,
-    usage_revision: u64,
-    usage: UsageReads,
+    imported_paths: Option<HashSet<String>>,
     start: Counters,
     counters: Counters,
     css: Vec<String>,
@@ -111,13 +108,6 @@ impl Module {
                 }
             }
         }
-    }
-
-    fn update_usage(&mut self, program: &Program) -> bool {
-        let usage = Usage::of(program);
-        let changed = usage != self.usage;
-        self.usage = usage;
-        changed
     }
 
     fn inputs(&self, signatures: &Signatures, declarations: &HashMap<String, u64>) -> Vec<u64> {
@@ -223,9 +213,8 @@ pub struct Session {
     modules: HashMap<String, Module>,
     signatures: Signatures,
     declarations: HashMap<String, u64>,
-    usage_dirty: bool,
-    usage_revision: u64,
-    usage: Usage,
+    paths_dirty: bool,
+    imported_paths: HashMap<String, HashSet<String>>,
     published: IndexMap<String, Arc<Value>>,
     stats: SessionStats,
 }
@@ -237,7 +226,7 @@ impl Session {
             files: Files::default(), parsed: Parsed::default(), set: None, load_dirty: true,
             graph: 0, indices: HashMap::new(), revision: 1, modules: HashMap::new(),
             signatures: Signatures::default(), declarations: HashMap::new(),
-            usage_dirty: false, usage_revision: 0, usage: Usage::default(),
+            paths_dirty: false, imported_paths: HashMap::new(),
             published: IndexMap::new(), stats: SessionStats::default(),
         }
     }
@@ -285,10 +274,8 @@ impl Session {
         if !reuse_resolutions(old, &mut program) {
             return false;
         }
-        self.stats.usage += 1;
         let module = self.modules.get_mut(path).unwrap();
         module.update(&program, self.revision);
-        self.usage_dirty |= module.update_usage(&program);
         *old = program;
         set.sources.insert(path.to_owned(), text);
         true
@@ -308,19 +295,15 @@ impl Session {
 
         self.graph += 1;
         self.indices = next.order.iter().chain(next.signatures.keys()).enumerate().map(|(i, path)| (path.clone(), i)).collect();
-        self.modules.retain(|path, _| {
+        self.modules.retain(|path, module| {
             let keep = next.programs.contains_key(path);
-            self.usage_dirty |= !keep;
+            self.paths_dirty |= !keep && module.checked.as_ref().is_some_and(|c| !c.needs.imported_paths.is_empty());
             keep
         });
         for path in &next.order {
             let module = self.modules.entry(path.clone()).or_default();
             let program = &next.programs[path];
             let same_source = self.set.as_ref().is_some_and(|old| old.sources.get(path) == next.sources.get(path));
-            if !same_source {
-                self.stats.usage += 1;
-                self.usage_dirty |= module.update_usage(program);
-            }
             if !same_source || !import_resolutions(&self.set.as_ref().unwrap().programs[path]).eq(import_resolutions(program)) {
                 module.update(program, self.revision);
             }
@@ -368,7 +351,11 @@ impl Session {
                 });
                 checker.run(&set.programs[path]);
                 let signature = checker.signature(&set.programs[path]);
-                module.checked = Some(Checked { source: module.revision, imports: inputs, diags: checker.diags, guessed: checker.guessed });
+                self.paths_dirty |= match &module.checked {
+                    Some(old) => old.needs.imported_paths != checker.needs.imported_paths,
+                    None => !checker.needs.imported_paths.is_empty(),
+                };
+                module.checked = Some(Checked { source: module.revision, imports: inputs, diags: checker.diags, needs: checker.needs });
                 self.signatures.set(path, signature, self.revision);
             }
             diags.extend_from_slice(&module.checked.as_ref().unwrap().diags);
@@ -377,22 +364,15 @@ impl Session {
             return Err(diagnostics(&self.entry, &diags));
         }
 
-        if self.usage_dirty {
-            let mut usage = Usage::default();
-            for module in self.modules.values() {
-                usage.extend(&module.usage);
-            }
-            if self.usage != usage {
-                self.usage_revision = self.revision;
-                self.usage = usage;
-            }
-            self.usage_dirty = false;
+        if self.paths_dirty {
+            self.imported_paths = imported_paths(self.modules.values().filter_map(|m| m.checked.as_ref().map(|c| &c.needs)));
+            self.paths_dirty = false;
         }
         if let Err(error) = self.emit() {
             // app reports whole-program lowering errors before any target compiler error.
             let set = self.set.as_ref().unwrap();
-            let guessed = set.order.iter().map(|path| (path.clone(), self.modules[path].checked.as_ref().unwrap().guessed.clone())).collect();
-            return Err(match compile_linked(set, &guessed, &[], true, self.target) {
+            let needs = set.order.iter().map(|path| (path.clone(), self.modules[path].checked.as_ref().unwrap().needs.clone())).collect();
+            return Err(match compile_linked(set, &needs, &[], true, self.target) {
                 Err(e) => compile_error(e.0),
                 Ok(_) => error,
             });
@@ -413,15 +393,15 @@ impl Session {
                 (self.indices[dep], imports)
             }).collect::<Vec<_>>();
             let source = module.revision;
+            let imported = self.imported_paths.get(path);
             if let Some(cached) = &module.emitted {
                 if cached.source == source && &cached.imports == inputs
                     && start.same_used_offsets(cached.start, cached.counters)
-                    && (cached.usage_revision == self.usage_revision || cached.usage.matches(&self.usage))
+                    && cached.imported_paths.as_ref() == imported
                 {
                     let old_graph = cached.graph == self.graph && cached.dependency_sources == dependency_sources;
                     if old_graph || cached.bindings == bindings() {
                         let cached = self.modules.get_mut(path).unwrap().emitted.as_mut().unwrap();
-                        cached.usage_revision = self.usage_revision;
                         cached.graph = self.graph;
                         cached.dependency_sources = dependency_sources;
                         start.advance(cached.counters);
@@ -431,7 +411,7 @@ impl Session {
             }
 
             self.stats.emitted += 1;
-            let result = emit_module(set, path, &self.usage, start, self.target, &self.module_name, self.spa, &module.checked.as_ref().unwrap().guessed)
+            let result = emit_module(set, path, start, self.target, &self.module_name, self.spa, &module.checked.as_ref().unwrap().needs, imported)
                 .map_err(|error| json!({ "error": error }))?;
             let output = json!({ "code": result.code, "map": result.map, "css": result.css.join("\n") });
             let bindings = bindings();
@@ -443,7 +423,7 @@ impl Session {
             };
             module.emitted = Some(Emission {
                 source, imports: inputs, graph: self.graph, dependency_sources, bindings,
-                usage_revision: self.usage_revision, usage: result.usage, start, counters: result.counters,
+                imported_paths: imported.cloned(), start, counters: result.counters,
                 css: result.css, output,
             });
             start.advance(result.counters);
