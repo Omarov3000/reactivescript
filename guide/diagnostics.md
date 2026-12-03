@@ -100,7 +100,8 @@ export default component App() {
 ### ASSIGNMENT
 
 A source is written with `:=` as a statement, in a handler or an action (W-1). There is no `=`, `+=` or `++` on state.
-To write from the value as it stands at the write, give a function: `n := v => v + 1` (W-6).
+Use `n := n + 1`, or give a function to write from the value as it stands at the write, `n := v => v + 1` (W-6).
+For a foreign object, call a method such as `node.toggleAttribute("hidden", true)`.
 
 ```rx before
 export default component App() {

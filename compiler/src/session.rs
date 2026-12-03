@@ -429,7 +429,7 @@ impl Session {
             }
 
             self.stats.emitted += 1;
-            let result = emit_module(set, path, &self.usage, start, self.target, &self.module_name)
+            let result = emit_module(set, path, &self.usage, start, self.target, &self.module_name, self.spa)
                 .map_err(|error| json!({ "error": error }))?;
             let output = json!({ "code": result.code, "map": result.map, "css": result.css.join("\n") });
             let bindings = bindings();

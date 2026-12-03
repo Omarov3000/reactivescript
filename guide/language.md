@@ -114,8 +114,46 @@ effect (count) { log($0) }   // runs after `count` changes; `$0` is its value (a
 
 - A write is `x := v`, `x.field := v`, `xs[i].done := v`, or functional `x := old => …` (applied to the slot as it
   stands at the write).
-- A plain record or array used directly from a JS/TS import seeds a fresh
-  source root for each mount. Its nested values are shared.
+- A source owns its root and borrows nested containers.
+  A plain record or array used directly from a JS/TS import seeds a fresh source root for each mount; its nested values are shared.
+  Other seed forms can share the store association, so a later mount may observe an edit even while the original JS object is unchanged.
+
+  Each cell shows **original JS object changes / a later mount sees the edit**.
+
+  | Seed form | Whole-value replacement | Nested path write |
+  | --- | --- | --- |
+  | Direct JS/TS import | No / No | No / Yes |
+  | Local alias of an import | No / Yes | No / Yes |
+  | Function returning the shared container | No / Yes | No / Yes |
+  | Whole-value write of a foreign container | No / No | No / Yes |
+
+  Call `structuredClone` when you need independence in a cell with a Yes.
+  The No / No cases do not require a copy for those writes.
+
+  `defaults.ts` exports `const structuredClone = globalThis.structuredClone` for the
+  pure import used by these [executable examples](../runtime/source-initializer-regression.mjs).
+
+  ```rx
+  import pure { initialPosition, readPosition, structuredClone } from "./defaults.ts"
+
+  source direct := structuredClone(initialPosition)
+  alias = initialPosition
+  source fromAlias := peek(structuredClone(alias))
+  source fromCall := structuredClone(readPosition())
+  source nested := structuredClone(initialPosition)
+  source replacement := { a: { n: 0 } }
+  action updateNested() { nested.a.n := 1 }
+  action replace() { replacement := structuredClone(initialPosition) }
+  action updateReplacement() { replacement.a.n := 1 }
+  ```
+- In an action or handler, choose the operation by what owns the target:
+
+  ```rx
+  state.hidden := true
+  node.toggleAttribute("hidden", true)
+  ```
+
+  The first stages a source write. The second calls a method on a foreign object.
 - Arrays and plain objects track by field. A `Map`, `Set`, `Date`, or other class instance is held by
   reference, including when nested in a store. A write to the containing slot publishes a replacement.
 - In a keyed source, `rows[i] := nextRow` updates the existing row when the key stays the same. Only readers of

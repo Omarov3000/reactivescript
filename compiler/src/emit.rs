@@ -341,6 +341,7 @@ pub(crate) struct EmittedModule {
 
 pub(crate) fn emit_module(
     set: &ModuleSet, path: &str, usage: &Usage, start: Counters, target: Target, module_name: &str,
+    spa: bool,
 ) -> Result<EmittedModule, String> {
     let mut g = Gen::new(usage, set);
     g.by_source = true;
@@ -348,7 +349,7 @@ pub(crate) fn emit_module(
     g.usage_reads = Some(RefCell::new(UsageReads::default()));
     g.counters = start;
     let body = g.module(path, &set.programs[path]).map_err(|e| format!("{}: not compiled: {}", set.entry, e.0))?;
-    let lowered = lower_view(&body, path, target, module_name, Some((path, &set.sources[path])))?;
+    let lowered = lower_view(&body, path, target, module_name, Some((path, &set.sources[path])), spa)?;
     Ok(EmittedModule {
         code: lowered.code, map: lowered.map, css: g.css,
         usage: g.usage_reads.unwrap().into_inner(), counters: g.counters.delta(start),
@@ -373,6 +374,7 @@ struct Gen<'p> {
     counters: Counters,
     /// CSS-2: the scope class of the view being emitted
     style_hash: Option<String>,
+    uses_owner: bool,
     hoisted: HashMap<*const Expr, String>,
     hoisted_catch: HashMap<*const Expr, String>,
     frames: Vec<Frame>,
@@ -405,6 +407,7 @@ impl<'p> Gen<'p> {
             mod_decls: &[],
             counters: Counters::default(),
             style_hash: None,
+            uses_owner: false,
             hoisted: HashMap::new(),
             hoisted_catch: HashMap::new(),
             frames: vec![],
@@ -652,9 +655,21 @@ impl<'p> Gen<'p> {
             // a component's view (or the program's) has its own scope; a branch keeps its view's
             self.style_hash = self.style(view)?;
         }
+        let parent_uses_owner = std::mem::take(&mut self.uses_owner);
         let r = self.block0(decls, view, env, exports_tail);
+        let capture_owner = std::mem::replace(&mut self.uses_owner, parent_uses_owner);
         self.style_hash = prev;
-        r
+        r.map(|mut body| {
+            if capture_owner {
+                body.insert(0, konst("__o", rtc("owner", vec![])));
+            }
+            body
+        })
+    }
+
+    fn region_owner(&mut self) -> E {
+        self.uses_owner = true;
+        id("__o")
     }
     fn tsrx_file(&self) -> String {
         self.file.strip_suffix(".rx").unwrap_or(&self.file).to_string()
@@ -757,7 +772,7 @@ impl<'p> Gen<'p> {
     }
 
     fn block0(&mut self, decls: &[Decl], view: &[Markup], env: Env, exports_tail: Option<E>) -> R<Vec<S>> {
-        let mut out: Vec<S> = vec![konst("__o", rtc("owner", vec![]))];
+        let mut out: Vec<S> = Vec::new();
         // MO-1: each .rx dependency instantiated (once per app), its exports bound by name
         let mut instantiated: HashSet<String> = HashSet::new();
         for d in decls {
@@ -870,7 +885,9 @@ impl<'p> Gen<'p> {
                 };
                 let js = self.lookup(env, alias).unwrap().js;
                 out.push(konst(js.clone(), v));
-                out.push(sexpr(rtc("reg", vec![str(alias.clone()), obj(vec![("value", id(js))])])));
+                if !self.by_source {
+                    out.push(sexpr(rtc("reg", vec![str(alias.clone()), obj(vec![("value", id(js))])])));
+                }
             }
             at(&mut out, n0, d.line());
         }
@@ -913,7 +930,9 @@ impl<'p> Gen<'p> {
             };
             // RG-7: the declaration is the context's identity
             out.push(konst(mg(name), rtc("context", vec![str(name.clone()), dv])));
-            out.push(sexpr(rtc("reg", vec![str(name.clone()), obj(vec![("value", id(mg(name)))])])));
+            if !self.by_source {
+                out.push(sexpr(rtc("reg", vec![str(name.clone()), obj(vec![("value", id(mg(name)))])])));
+            }
             at(&mut out, n0, d.line());
         }
         for d in decls {
@@ -935,7 +954,9 @@ impl<'p> Gen<'p> {
             let body = self.stmts(body, penv, &Ctx { imp: true, gen: true, host: true, ..Ctx::default() }, false)?;
             let gen = E::Func(Box::new(Func { name: None, params: params.iter().map(|p| P::Id(mg(p))).collect(), directives: vec![], body, is_async: false, generator: true }));
             out.push(konst(mg(name), rtc("action", vec![gen])));
-            out.push(sexpr(rtc("reg", vec![str(name.clone()), obj(vec![("value", id(mg(name)))])])));
+            if !self.by_source {
+                out.push(sexpr(rtc("reg", vec![str(name.clone()), obj(vec![("value", id(mg(name)))])])));
+            }
             at(&mut out, n0, d.line());
         }
         for d in decls {
@@ -1061,14 +1082,18 @@ impl<'p> Gen<'p> {
         let b = self.frames[env].vars.get(name).unwrap().clone();
         let mut out = match d {
             Decl::Source { question: true, init, .. } => self.hoist(Some(name), init, env, true)?,
-            Decl::Eq { e, .. } if !matches!(&e.k, ExprKind::Draft { .. }) => {
-                let mut v = self.hoist(Some(name), e, env, true)?;
-                v.append(&mut self.hoist_catches(name, e, env)?);
-                v
-            }
+            Decl::Eq { e, .. } if !matches!(&e.k, ExprKind::Draft { .. }) => self.hoist(Some(name), e, env, true)?,
             _ => vec![],
         };
-        out.append(&mut self.value1(d, env, &b)?);
+        // CP-4c: the harness observes bindings by name. App builds only need the
+        // registration that associates a named hoisted await with its refresh accessor.
+        let register = !self.by_source || !out.is_empty();
+        if let Decl::Eq { e, .. } = d {
+            if !matches!(&e.k, ExprKind::Draft { .. }) {
+                out.append(&mut self.hoist_catches(name, e, env)?);
+            }
+        }
+        out.append(&mut self.value1(d, env, &b, register)?);
         Ok(out)
     }
     /// 07 §3 / R-1: each `await` that is not the equation's result is its own async memo, asked only while the conditions that
@@ -1147,7 +1172,7 @@ impl<'p> Gen<'p> {
         }
         Ok(out)
     }
-    fn value1(&mut self, d: &Decl, env: Env, b: &Bind) -> R<Vec<S>> {
+    fn value1(&mut self, d: &Decl, env: Env, b: &Bind, register: bool) -> R<Vec<S>> {
         let prev = |out: &mut Vec<S>| {
             if let Some(p) = &b.prev {
                 out.push(konst(p.clone(), rtc("pre", vec![id(b.js.clone())])));
@@ -1168,7 +1193,8 @@ impl<'p> Gen<'p> {
                 if let Some(key) = key {
                     args.push(str(key.clone()));
                 }
-                let mut out = vec![S::Const(pair(), rtc("source", args)), self.reg(name, b, true)];
+                let mut out = vec![S::Const(pair(), rtc("source", args))];
+                out.extend(register.then(|| self.reg(name, b, true)));
                 prev(&mut out);
                 Ok(out)
             }
@@ -1180,7 +1206,8 @@ impl<'p> Gen<'p> {
                 if let Some(k) = key {
                     args.push(str(k.clone()));
                 }
-                let mut out = vec![S::Const(pair(), rtc("question", args)), self.reg(name, b, true)];
+                let mut out = vec![S::Const(pair(), rtc("question", args))];
+                out.extend(register.then(|| self.reg(name, b, true)));
                 prev(&mut out);
                 Ok(out)
             }
@@ -1195,13 +1222,14 @@ impl<'p> Gen<'p> {
                 if let Some(k) = key {
                     args.push(str(k.clone()));
                 }
-                let mut out = vec![S::Const(pair(), rtc("question", args)), self.reg(name, b, true)];
+                let mut out = vec![S::Const(pair(), rtc("question", args))];
+                out.extend(register.then(|| self.reg(name, b, true)));
                 prev(&mut out);
                 Ok(out)
             }
             Decl::Eq { name, e, key, deferred, .. } => {
                 let fin = |mut out: Vec<S>, g: &Self| {
-                    out.push(g.reg(name, b, false));
+                    out.extend(register.then(|| g.reg(name, b, false)));
                     prev(&mut out);
                     Ok(out)
                 };
@@ -1677,7 +1705,7 @@ impl<'p> Gen<'p> {
                     }
                 }
             }
-            ExprKind::Use(n) => rtc("useGet", vec![self.reference(n, env, &Ctx { dynamic: ctx.dynamic, ..Ctx::default() })?, id("__o"), self.lookup(env, "$#component").map(|b| str(b.js)).unwrap_or_else(undef)]),
+            ExprKind::Use(n) => rtc("useGet", vec![self.reference(n, env, &Ctx { dynamic: ctx.dynamic, ..Ctx::default() })?, self.region_owner(), self.lookup(env, "$#component").map(|b| str(b.js)).unwrap_or_else(undef)]),
             ExprKind::Bin { op, l, r } => {
                 let l = self.expr(l, env, &sub)?;
                 let r = self.expr(r, env, &sub)?;
@@ -1814,7 +1842,7 @@ impl<'p> Gen<'p> {
                     }
                     let w = if target.is_ctx() {
                         let c = self.reference(&target.name, env, &Ctx { dynamic: ctx.dynamic, ..Ctx::default() })?;
-                        dot(rtc("use", vec![c, id("__o")]), "w")
+                        dot(rtc("use", vec![c, self.region_owner()]), "w")
                     } else {
                         match self.lookup(env, &target.name).and_then(|b| b.w) {
                             Some(w) => id(w),
@@ -2151,11 +2179,11 @@ pub struct Lowered {
     pub map: Option<String>,
 }
 
-/// Each module's JSX → JavaScript for `target` (`ref/compile/jsx.ts`): dom and ssr with hydration; universal over the
+/// Each module's JSX → JavaScript for `target` (`ref/compile/jsx.ts`): dom and ssr with hydration unless dom is client-only; universal over the
 /// renderer `module_name`. With `rx` (the module's `.rx` path and text), the output carries a source map onto it. CP-1c:
 /// Solid's positions are the program's layout; each maps to the `.rx` line it was lowered from (`oxc::Build::lines`), at
 /// that line's first non-blank column. An error's `(line:column)` is reported as its `.rx` line.
-pub fn lower_view(module: &[S], filename: &str, target: Target, module_name: &str, rx: Option<(&str, &str)>) -> Result<Lowered, String> {
+pub fn lower_view(module: &[S], filename: &str, target: Target, module_name: &str, rx: Option<(&str, &str)>, spa: bool) -> Result<Lowered, String> {
     use solidjs_compiler::{compile_program, CompileOptions, Generate};
     let alloc = oxc_allocator::Allocator::default();
     let build = crate::oxc::Build::new(&alloc);
@@ -2169,7 +2197,7 @@ pub fn lower_view(module: &[S], filename: &str, target: Target, module_name: &st
             Target::Dom => Generate::Dom,
             Target::Ssr => Generate::Ssr,
         },
-        hydratable: target != Target::Universal,
+        hydratable: target == Target::Ssr || (target == Target::Dom && !spa),
         module_name: module_name.to_string(),
         source_map: rx.is_some(),
         ..CompileOptions::default()

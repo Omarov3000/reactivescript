@@ -133,7 +133,7 @@ fn lower_one(r: &Value) -> Value {
         let rx = with_maps.then(|| (path.as_str(), files.get(path).map(|s| s.as_str()).unwrap_or("")));
         let (mut t, mut m) = (Map::new(), Map::new());
         for (k, target, module_name) in [("universal", Target::Universal, renderer), ("dom", Target::Dom, "@solidjs/web"), ("ssr", Target::Ssr, "@solidjs/web")] {
-            t.insert(k.into(), match lower_view(module, name, target, module_name, rx) {
+            t.insert(k.into(), match lower_view(module, name, target, module_name, rx, false) {
                 Ok(l) => {
                     if let Some(map) = l.map {
                         m.insert(k.into(), json!(map));
@@ -295,7 +295,7 @@ fn main() {
             for (name, module) in &out.files {
                 let path = &out.paths[name];
                 let text = read_disk(path).unwrap_or_default();
-                let l = lower_view(module, name, target, &module_name, Some((path, &text))).unwrap_or_else(|e| {
+                let l = lower_view(module, name, target, &module_name, Some((path, &text)), spa).unwrap_or_else(|e| {
                     eprintln!("{path}: {e}");
                     std::process::exit(1);
                 });

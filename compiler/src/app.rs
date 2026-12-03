@@ -43,7 +43,7 @@ pub fn app(entry: &str, target: Target, module_name: &str, spa: bool) -> Value {
         for (name, module) in &out.files {
             let path = &out.paths[name];
             let text = read_disk(path).unwrap_or_default();
-            let l = lower_view(module, path, target, module_name, Some((path, &text))).map_err(|e| json!({ "error": e }))?;
+            let l = lower_view(module, path, target, module_name, Some((path, &text)), spa).map_err(|e| json!({ "error": e }))?;
             modules.insert(path.clone(), json!({ "code": l.code, "map": l.map, "css": out.module_css[name] }));
         }
         Ok(json!({ "entry": set.entry, "css": out.css, "modules": modules }))

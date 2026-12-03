@@ -26,18 +26,29 @@ console.log("✓ standalone analysis uses the declaration grammar");
 
 const assignmentWitness = spawnSync(process.execPath, ["-e", `
   const { analyze } = require(process.argv[1]);
-  console.log(analyze("assignment.rx", process.argv[2], ""));
+  console.log(JSON.stringify(process.argv.slice(2).map(source => JSON.parse(analyze("assignment.rx", source, "")).diagnostics)));
 `, fileURLToPath(new URL("../index.js", import.meta.url)), `
   export component App() {
     action expand(node: HTMLDivElement) { node.hidden = true }
     <div ref={expand} />
   }
+`, `
+  export default component App() {
+    source n := 0
+    <button onClick={() => { n = n + 1 }}>{n}</button>
+  }
 `], { encoding: "utf8", timeout: 2_000, killSignal: "SIGKILL" });
 assert.equal(assignmentWitness.status, 0, assignmentWitness.error?.message ?? assignmentWitness.stderr);
-const assignmentDiagnostics = JSON.parse(assignmentWitness.stdout).diagnostics;
+const [assignmentDiagnostics, sourceAssignmentDiagnostics] = JSON.parse(assignmentWitness.stdout);
 assert.deepEqual(assignmentDiagnostics.map(d => d.code), ["ASSIGNMENT"]);
 assert.match(assignmentDiagnostics[0].message, /:=/);
-console.log("✓ recovering analysis returns one actionable member-assignment diagnostic");
+assert.match(assignmentDiagnostics[0].message, /foreign object/);
+assert.match(assignmentDiagnostics[0].message, /node\.toggleAttribute/);
+assert.equal(assignmentDiagnostics[0].message.includes("\n"), false);
+assert.deepEqual(sourceAssignmentDiagnostics.map(d => d.code), ["ASSIGNMENT"]);
+assert.ok(sourceAssignmentDiagnostics[0].message.includes("`n := n + 1`, or `n := v => v + 1` (W-1, W-6)"));
+assert.ok(sourceAssignmentDiagnostics[0].message.includes("no `=`, `+=` or `++` on state"));
+console.log("✓ recovering assignment diagnostics explain source writes and foreign methods");
 
 const examples = fileURLToPath(new URL("../../examples/", import.meta.url));
 let fail = 0;
@@ -49,6 +60,10 @@ for (const [entry, target, spa] of [["todo.rx", "dom"], ["todo.rx", "ssr"], ["sh
   const modules = Object.keys(out.modules ?? {});
   const ok = modules.length > 0 && !out.error && !out.diagnostics
     && createSession(filename, target, null, spa).build() === full;
+  if (ok && target === "dom") {
+    const usesHydration = Object.values(out.modules).some(module => module.code.includes("getNextElement"));
+    assert.equal(usesHydration, !spa, "client-only builds omit hydration helpers");
+  }
   if (!ok) fail++;
   console.log(`${ok ? "✓" : "✗"} ${entry} (${target}${spa ? ", client-only" : ""}): ${ok ? `${modules.length} modules` : JSON.stringify(out).slice(0, 300)}`);
 }
@@ -127,6 +142,21 @@ export default component App() {
   for row in cards { <row.view /> }
 }
 `);
+assert.ok(!componentValues.error && !componentValues.diagnostics, JSON.stringify(componentValues));
+const componentValuesCode = Object.values(componentValues.modules).map(m => m.code).join("\n");
+assert.equal(componentValuesCode.match(/__rt\.owner\(\)/g)?.length, 1, "only the region that reads a context captures its owner");
+console.log("✓ only regions with contextual reads or writes capture an owner");
+const refreshRegistration = compileFixture("refresh-registration", `
+source count := 0
+total = (await Promise.resolve(count)) + 1
+action reload() { refresh total }
+export default component App() { <span /> }
+`);
+assert.ok(!refreshRegistration.error && !refreshRegistration.diagnostics, JSON.stringify(refreshRegistration));
+const refreshCode = Object.values(refreshRegistration.modules).map(m => m.code).join("\n");
+assert.match(refreshCode, /__rt\.hoisted\("total"/);
+assert.deepEqual([...refreshCode.matchAll(/__rt\.reg\("([^"]+)"/g)].map(([, name]) => name), ["total"]);
+console.log("✓ app builds register only the binding needed by refresh of a hoisted await");
 const foreignPath = compileFixture("foreign-path", `
 context data
 component Child() {
