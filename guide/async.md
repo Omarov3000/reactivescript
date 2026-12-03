@@ -67,6 +67,12 @@ Place the read inside an `errored fallback(error) { … } { … }` region or cat
 failure where it is read. The seed covers the wait (R-7). A rejection still
 needs to be discharged (R-f-5).
 
+When a mount effect changes a seeded stream's key, a disarmed `loading` region
+keeps the content on screen while the new answer is pending (H-6). Solid's
+development build can log `ASYNC_OUTSIDE_LOADING_BOUNDARY` when that pending
+read reaches the root. Give the stream its real key on first render to avoid
+the mount-time requery.
+
 ## 2. Failures: a region where they're read
 
 There are two kinds of failure, and each has one home. A **read** that failed (the server's answer couldn't be

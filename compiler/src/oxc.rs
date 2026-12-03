@@ -246,12 +246,12 @@ impl<'a> Build<'a> {
         }))
     }
     /// A link of a spine, unwrapped (the chain wraps the outermost).
-    fn link(&self, e: &E) -> Expression<'a> {
+    fn link(&self, e: &E, allow_optional: bool) -> Expression<'a> {
         let b = &self.b;
         match e {
-            E::Member(o, p, opt) => Expression::new_static_member_expression(SPAN, self.link(o), IdentifierName::new(SPAN, self.s(p), b), *opt, b),
-            E::Index(o, i, opt) => Expression::new_computed_member_expression(SPAN, self.link(o), self.expr(i), *opt, b),
-            E::Call(f, args, opt) => Expression::new_call_expression(SPAN, self.link(f), None, self.args(args), *opt, b),
+            E::Member(o, p, opt) => Expression::new_static_member_expression(SPAN, self.link(o, allow_optional), IdentifierName::new(SPAN, self.s(p), b), allow_optional && *opt, b),
+            E::Index(o, i, opt) => Expression::new_computed_member_expression(SPAN, self.link(o, allow_optional), self.expr(i), allow_optional && *opt, b),
+            E::Call(f, args, opt) => Expression::new_call_expression(SPAN, self.link(f, allow_optional), None, self.args(args), allow_optional && *opt, b),
             _ => self.expr(e),
         }
     }
@@ -259,9 +259,9 @@ impl<'a> Build<'a> {
         let b = &self.b;
         if matches!(e, E::Member(..) | E::Index(..) | E::Call(..)) && Self::optional_spine(e) {
             let el = match e {
-                E::Member(o, p, opt) => ChainElement::new_static_member_expression(SPAN, self.link(o), IdentifierName::new(SPAN, self.s(p), b), *opt, b),
-                E::Index(o, i, opt) => ChainElement::new_computed_member_expression(SPAN, self.link(o), self.expr(i), *opt, b),
-                E::Call(f, args, opt) => ChainElement::new_call_expression(SPAN, self.link(f), None, self.args(args), *opt, b),
+                E::Member(o, p, opt) => ChainElement::new_static_member_expression(SPAN, self.link(o, true), IdentifierName::new(SPAN, self.s(p), b), *opt, b),
+                E::Index(o, i, opt) => ChainElement::new_computed_member_expression(SPAN, self.link(o, true), self.expr(i), *opt, b),
+                E::Call(f, args, opt) => ChainElement::new_call_expression(SPAN, self.link(f, true), None, self.args(args), *opt, b),
                 _ => unreachable!(),
             };
             return Expression::new_chain_expression(SPAN, el, b);
@@ -280,8 +280,8 @@ impl<'a> Build<'a> {
             E::Num(n) => Expression::new_numeric_literal(SPAN, *n, None, NumberBase::Decimal, b),
             E::Bool(v) => Expression::new_boolean_literal(SPAN, *v, b),
             E::Null => Expression::new_null_literal(SPAN, b),
-            E::Member(..) | E::Index(..) | E::Call(..) => self.link(e),
-            E::New(f, args) => Expression::new_new_expression(SPAN, self.expr(f), None, self.args(args), b),
+            E::Member(..) | E::Index(..) | E::Call(..) => self.link(e, true),
+            E::New(f, args) => Expression::new_new_expression(SPAN, self.link(f, false), None, self.args(args), b),
             E::DynamicImport(from) => Expression::new_import_expression(SPAN, self.expr(&E::Str(from.clone())), None, None, b),
             E::Arrow { params, body, is_async } => {
                 let body = match body {
