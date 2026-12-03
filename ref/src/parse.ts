@@ -103,7 +103,7 @@ function parseType(c: Cursor, braceStops = false, arrows = false): string {
 }
 /** `x: T key k = …` (ST-4): the type ends where the key begins (found by the type layer: the key was read as type text). */
 function splitKey(type: string | undefined): { type?: string; key?: string } { const m = type ? /^([\s\S]*?)\s+key\s+([A-Za-z_$][\w$]*)$/.exec(type) : null; return m ? { type: m[1], key: m[2] } : { type }; }
-function optType(c: Cursor, braceStops = false): string | undefined { c.ws(false); if (c.peek() === ":" && c.peek(1) !== "=") { c.i++; c.ws(); return parseType(c, braceStops); } return undefined; }
+function optType(c: Cursor, braceStops = false, arrows = false): string | undefined { c.ws(false); if (c.peek() === ":" && c.peek(1) !== "=") { c.i++; c.ws(); return parseType(c, braceStops, arrows); } return undefined; }
 
 /** R-f: `A | B` — error class names. `Error` (or TS's `unknown`/`any`) is every failure: undefined. */
 function parseClasses(c: Cursor): string[] | undefined {
@@ -269,6 +269,7 @@ function parseDecl(c: Cursor): Decl {
     const pure = c.keyword("pure"); c.ws();
     const names: { name: string; alias: string }[] = [];
     if (c.eat("{")) { c.ws(); while (!c.startsWith("}")) { const name = c.ident() ?? c.fail("import name"); c.ws(); let alias = name; if (c.keyword("as")) { c.ws(); alias = c.ident() ?? c.fail("alias"); c.ws(); } names.push({ name, alias }); if (!c.eat(",")) break; c.ws(); } c.expect("}"); }
+    else if (c.eat("*")) { c.ws(); if (!c.keyword("as")) c.fail("as"); c.ws(); names.push({ name: "*", alias: c.ident() ?? c.fail("namespace alias") }); }
     else { const name = c.ident() ?? c.fail("import name"); names.push({ name: "default", alias: name }); }
     c.ws(); if (!c.keyword("from")) c.fail("from"); c.ws();
     const from = parsePrimary(c); if (from.k !== "lit" || typeof from.v !== "string") c.fail("module path");
@@ -315,7 +316,7 @@ function parseDecl(c: Cursor): Decl {
   if (c.keyword("action")) {
     c.ws(); const name = c.ident() ?? c.fail("action name"); c.ws(); c.expect("("); c.ws();
     const params: string[] = []; const ptypes: (string | undefined)[] = [];
-    while (!c.startsWith(")")) { params.push(c.ident() ?? c.fail("param")); ptypes.push(optType(c)); c.ws(); if (!c.eat(",")) break; c.ws(); }
+    while (!c.startsWith(")")) { params.push(c.ident() ?? c.fail("param")); ptypes.push(optType(c, false, true)); c.ws(); if (!c.eat(",")) break; c.ws(); }
     c.expect(")"); c.ws();
     return { k: "action", name, params, ptypes, body: parseBlock(c), line };
   }
@@ -323,7 +324,7 @@ function parseDecl(c: Cursor): Decl {
     c.keyword("server"); c.ws(); if (c.keyword("action")) c.fail("`server fn` (SF-1: one form — it is io when its body is; there is no `server action`)"); c.keyword("fn");
     c.ws(); const name = c.ident() ?? c.fail("server function name"); c.ws(); c.expect("("); c.ws();
     const params: string[] = []; const ptypes: (string | undefined)[] = [];
-    while (!c.startsWith(")")) { params.push(c.ident() ?? c.fail("param")); ptypes.push(optType(c)); c.ws(); if (!c.eat(",")) break; c.ws(); }
+    while (!c.startsWith(")")) { params.push(c.ident() ?? c.fail("param")); ptypes.push(optType(c, false, true)); c.ws(); if (!c.eat(",")) break; c.ws(); }
     c.expect(")"); const ret = optType(c, true); c.ws();
     return { k: "server", name, params, ptypes, ret, body: parseBlock(c), line };
   }
@@ -516,6 +517,7 @@ function parseBin(c: Cursor, lvl: number): Expr {
 }
 function parseUnary(c: Cursor): Expr {
   c.ws();
+  if (c.keyword("void")) return { k: "un", op: "void", e: parseUnary(c) };
   if (c.eat("!")) return { k: "un", op: "!", e: parseUnary(c) };
   if (c.peek() === "-" && c.peek(1) !== ">") { c.i++; return { k: "un", op: "-", e: parseUnary(c) }; }
   if (c.keyword("pre")) {
@@ -602,7 +604,7 @@ function parsePrimary(c: Cursor): Expr {
   if (/^server\s+fn\s*\(/.test(c.src.slice(c.i))) {                   // 12 SF-1d: an anonymous server fn, for whatever wraps it
     c.keyword("server"); c.ws(); c.keyword("fn"); c.ws(); c.expect("("); c.ws();
     const params: string[] = []; const ptypes: (string | undefined)[] = [];
-    while (!c.startsWith(")")) { params.push(c.ident() ?? c.fail("param")); ptypes.push(optType(c)); c.ws(); if (!c.eat(",")) break; c.ws(); }
+    while (!c.startsWith(")")) { params.push(c.ident() ?? c.fail("param")); ptypes.push(optType(c, false, true)); c.ws(); if (!c.eat(",")) break; c.ws(); }
     c.expect(")"); const ret = optType(c, true); c.ws();
     return { k: "serverfn", params, ptypes, ret, body: parseBlock(c) };
   }

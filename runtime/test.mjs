@@ -17,11 +17,16 @@ const check = (name, ok, detail = "") => { if (!ok) fail++; console.log(`${ok ? 
 try {
   execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "conformance.mjs"], { cwd: here, stdio: "inherit" });
   execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "stream-regression.mjs"], { cwd: here, stdio: "inherit" });
+  execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "embedded-stream-regression.mjs"], { cwd: here, stdio: "inherit" });
+  execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "source-initializer-regression.mjs"], { cwd: here, stdio: "inherit" });
   execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "source-first-paint-catch.mjs"], { cwd: here, stdio: "inherit" });
   execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "foreign-source-regression.mjs"], { cwd: here, stdio: "inherit" });
   execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "renderer-callback.mjs"], { cwd: here, stdio: "inherit" });
   execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "identity-region.mjs"], { cwd: here, stdio: "inherit" });
   execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "string-escapes.mjs"], { cwd: here, stdio: "inherit" });
+  execFileSync(process.execPath, ["--conditions=node", "optional-child-regression.mjs"], { cwd: here, stdio: "inherit" });
+  execFileSync(process.execPath, ["aria-projection-regression.mjs"], { cwd: here, stdio: "inherit" });
+  execFileSync(process.execPath, ["ts-rx-import-regression.mjs"], { cwd: here, stdio: "inherit" });
   const probe = `import("@reactivescript/runtime").then(m => console.log(Object.keys(m).sort().join(",")))`;
   for (const [cond, build] of [["browser", "web"], ["node", "server"]]) {
     const keys = execFileSync(process.execPath, ["--conditions=" + cond, "--input-type=module", "-e", probe], { cwd: tmp }).toString().trim();

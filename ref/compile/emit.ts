@@ -83,7 +83,9 @@ export function compileModules(set: ModuleSet, opts: { extraStmts?: Stmt[][] } =
     else {
       const exported = p.decls.filter(d => (d as { exported?: boolean }).exported && "name" in d && d.k !== "typedecl").map(d => (d as { name: string }).name);
       const isComp = (n: string) => p.decls.some(d => d.k === "component" && d.name === n);
-      const body = g.block(p.decls, [], new Env(null), 1, `{ ${exported.map(n => `${J(n)}: ${isComp(n) ? cm(n) : mg(n)}`).join(", ")} }`);
+      const bindings = exported.map(n => `${J(n)}: ${isComp(n) ? cm(n) : mg(n)}`);
+      for (const d of p.decls) if (d.k === "component" && d.isDefault) bindings.push(`default: ${cm(d.name)}`);
+      const body = g.block(p.decls, [], new Env(null), 1, `{ ${bindings.join(", ")} }`);
       files.set(out(path), `${head}${g.top.join("\n")}${g.top.length ? "\n" : ""}export default function module(__rt) {\n  const __B = __rt.B;\n${body}\n}\n`);
     }
   }
@@ -107,7 +109,9 @@ class Gen {
     // a package's JS (\`@solidjs/web/server-functions\`): a real import at module level, where a hoisted server fn's wrappers are
     for (const d of decls) if (d.k === "import" && !d.resolved && !d.from.startsWith(".")) {
       const names = d.names.filter(n => !BUILTINS.has(n.name) && n.name !== "log");
-      if (names.length) this.top.push(`import { ${names.map(n => `${n.name} as w$${n.alias}`).join(", ")} } from ${J(d.from)};`);
+      const namespace = names.find(n => n.name === "*");
+      if (namespace) this.top.push(`import * as w$${namespace.alias} from ${J(d.from)};`);
+      else if (names.length) this.top.push(`import { ${names.map(n => `${n.name} as w$${n.alias}`).join(", ")} } from ${J(d.from)};`);
     }
   }
   /** 12 SF-7a: a server fn as Solid's \`"use server"\` function at module level — it may name only its parameters, its locals
@@ -165,7 +169,8 @@ class Gen {
       case "source": case "eq": return { kind: "acc", js: mg(alias) };
       default: return { kind: "val", js: mg(alias) };
     }
-    const d = this.mods!.set.programs.get(path)?.decls.find(x => "name" in x && (x as { name: string }).name === name) as Decl | undefined;
+    const d = this.mods!.set.programs.get(path)?.decls.find(x =>
+      name === "default" ? x.k === "component" && x.isDefault : "name" in x && x.name === name);
     const js = mg(alias);
     if (!d) return { kind: "val", js };
     switch (d.k) {
@@ -493,7 +498,7 @@ class Gen {
         if (e.op === "!=") return `!__rt.eq(${go(e.l)}, ${go(e.r)})`;
         return `(${go(e.l)} ${e.op} ${go(e.r)})`;
       }
-      case "un": return `(${e.op}${go(e.e)})`;
+      case "un": return `(${e.op}${e.op === "void" ? " " : ""}${go(e.e)})`;
       case "draft": throw new CompileError("a draft is an equation's whole expression");
       case "spread": throw new CompileError("spread outside an array literal");
       case "omit": return `__rt.omit(${[go(e.e), ...e.keys.map(k => J(k))].join(", ")})`;   // RG-4b: Solid's live view

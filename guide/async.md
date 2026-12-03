@@ -59,6 +59,14 @@ forecast = city == "" ? null : city.length < 3 ? throw TooShort(city) : await fe
   The `[]` is a stand-in, not an answer. A click that works something out from the list (where a row goes, whether
   the list is full) would compute it from an empty list, so keep that control `disabled` while `folderAns == null`.
 
+
+For a stream in a keyed child, the seed and error region do separate jobs.
+`rows = await* props.liveValue() -> []` lets the child render its first frame, and
+`{rows[0] ?? "Pending row"}` can display a placeholder from that empty array.
+Place the read inside an `errored fallback(error) { … } { … }` region or catch the
+failure where it is read. The seed covers the wait (R-7). A rejection still
+needs to be discharged (R-f-5).
+
 ## 2. Failures: a region where they're read
 
 There are two kinds of failure, and each has one home. A **read** that failed (the server's answer couldn't be

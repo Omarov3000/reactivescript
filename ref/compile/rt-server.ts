@@ -1,4 +1,4 @@
-import { assignDraft, isStructuredStoreValue, preserveStoreValue } from "./store-write.ts";
+import { assignDraft, copySourceRoot, isStructuredStoreValue, preserveStoreValue } from "./store-write.ts";
 import { aria } from "./dom-attributes.ts";
 import { event } from "./event-handlers.ts";
 import { pureMath } from "./js-globals.ts";
@@ -138,6 +138,7 @@ export function createApp(opts: { api?: Record<string, (...a: any[]) => unknown>
     lookup(name: string): Entry { const l = registry.get(name); if (!l?.length) { if (jsErrors.has(name)) return { value: jsErrors.get(name) }; throw new Error(`unbound ${name}`); } return l[l.length - 1]; },   // a server function's request has its module's error classes, not the page's registry
 
     // ---- declarations: the same primitives, from the server build. Writes do not happen on the server (SV-2). ----
+    copySourceRoot,
     source(name: string, init: unknown, guessed = false, _key?: string): [Acc, Writer] {   // guessed: the client's optimistic layer over the writable (AC-3), so the owner trees (and hydration keys) match
       void name;
       if (isStructuredStoreValue(init)) { const [store] = createStore(preserveStoreValue(init)); const [get] = createSignal<unknown>(store); if (guessed) { const [view] = (createOptimisticStore as any)(() => get(), Array.isArray(init) ? [] : {}); return ro(() => view); } return ro(get as Acc); }
@@ -243,7 +244,7 @@ export function createApp(opts: { api?: Record<string, (...a: any[]) => unknown>
     aria,
 
     // ---- views: compiled JSX (compile/jsx.ts, generate "ssr", hydratable) does the rest ----
-    show: (v: unknown) => isView(v) ? v : escape(fmt(v)),
+    show: (v: unknown) => v === undefined || isView(v) ? v : escape(fmt(v)),
     /** A failure of another class passes to the boundary above (R-f-4): on the server, a rethrow from the fallback. The
      *  client's unwrapping memo has no counterpart here: its id is reserved. */
     TypedErrored(props: { classes: unknown[]; fallback: (err: Acc) => unknown; children: unknown }) {

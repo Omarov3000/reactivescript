@@ -614,7 +614,12 @@ class Checker {
         case "action": exports.set(d.name, { kind: "action" }); break;
         case "server": exports.set(d.name, { kind: "server", io: !!s.io, params: (s.params ?? []).map(p => p.name), rejects: arr(s.serverRejects?.()) }); break;
         case "errclass": exports.set(d.name, { kind: "errclass", params: d.k === "error" ? d.params : [] }); break;
-        case "comp": exports.set(d.name, { kind: "comp", sig: this.compSig!(s.compRegion!) }); break;
+        case "comp": {
+          const component = { kind: "comp", sig: this.compSig!(s.compRegion!) } as const;
+          exports.set(d.name, component);
+          if (d.k === "component" && d.isDefault) exports.set("default", component);
+          break;
+        }
         case "context": { const c = s.ctx!; exports.set(d.name, { kind: "context", key: c.key, source: c.source, dflt: c.dflt, rows: arr(c.contract?.rows), fails: arr(c.contract?.fails), type: d.k === "context" ? d.type?.replace(ROW_WORDS, "") : undefined }); break; }
       }
     }
@@ -1426,7 +1431,15 @@ class Checker {
         for (const it of e.reqs) if (routes(a.site).some(q => escP(q, it.name))) pushR({ ...it, line: it.line < 0 ? a.line : it.line, what: `${it.what} (in <${a.tag}>)` });
       }
       for (const a of argF) if (compOf(a.app.site) === C) for (const cls of a.f.cls) for (const p of PF(a.app.comp, a.field)) {
-        if (p.term) { if (escF(p.chain, cls)) { this.line = a.app.line; this.err("UNCAUGHT_ACTION_FAILURE", "R-f-6", `action ${p.term.name} in <${a.app.tag}> reads props.${a.field}, which can fail with ${cls} here (line ${a.app.line}), and does not catch it`); } continue; }
+        if (p.term) {
+          if (escF(p.chain, cls)) {
+            this.line = a.app.line;
+            const action = p.term.line > 0 ? `${p.term.name} on line ${p.term.line}` : p.term.name;
+            const argument = a.field === "*" ? "{...…}" : `${a.field}={…}`;
+            this.err("UNCAUGHT_ACTION_FAILURE", "R-f-6", `action ${action} reads a value supplied through <${a.app.tag} ${argument}> that can fail with ${cls}. Catch the failure inside the action`);
+          }
+          continue;
+        }
         if (routes(a.app.site).some(q => escF([...p.chain, ...q], cls))) { pushF({ cls, line: a.app.line, what: `<${a.app.tag} ${a.field === "*" ? "{...…}" : `${a.field}={…}`}>` }); break; }
       }
       const res = { fails, reqs }; escBusy.delete(C); escMemo.set(C, res); return res;

@@ -130,6 +130,7 @@ Added:
 | `a ?? b` | nullish coalescing (absence propagates like `\|\|`) | R-5 |
 | `` `a ${e} b` `` | template literal | — |
 | `o?.k`, `xs.map(f)` | optional chaining, method calls | — |
+| `void e` | evaluate the operand and discard its value; the result is `undefined` | — |
 | `===` / `!==` | accepted as `==` / `!=` | E-6 |
 | `use name` | the nearest provision above (a unary form: `(use x) == y`) | RG-7 |
 | `type T = …` | a TS type declaration, kept as text | — |
@@ -184,6 +185,8 @@ attributes are equations, children are readers, components are applied as
   where any of those reads go (R-2, R-f-5). On an HTML element it is read
   where the element is (S-surface-5).
 - `for x in e` keys rows by identity, or by the collection's `key` (ST-4b).
+- A child interpolation whose value is `undefined` contributes no DOM content.
+  Use `str(value)` to show the word `undefined` explicitly.
 - Text follows JSX: whitespace that contains a line break is not text, a
   line's leading and trailing whitespace is not text, and text that runs
   over two lines is joined by one space. Write `{" "}` where a space is
@@ -199,6 +202,8 @@ attributes are equations, children are readers, components are applied as
   panes.
 
 A boolean in a named `aria-*` attribute is the string `"true"` or `"false"`.
+This conversion applies to element attributes in the TypeScript projection
+and at runtime. Component props retain the values declared by their types.
 `null` and `undefined` leave the attribute absent.
 
 ## 5. Imperative scope (02 SC-2, 06 AC)

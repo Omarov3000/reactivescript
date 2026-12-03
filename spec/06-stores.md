@@ -24,7 +24,10 @@ AC-1…AC-5 (S-store-1…5, S-solid-8/9/15/20/26/32…35/37). Optimistic path wr
   applies (an equal-by-paths value is a no-op and keeps the old identity).
   `x.a.b := v` mutates in place and notifies `(x.a, b)`; readers of `x`
   alone are not notified. Several path writes in one imperative run are one
-  change (W-3).
+  change (W-3). A plain record or array taken directly from a JS/TS import
+  initializes a source-owned shallow root. Replacing it does not change the
+  root of a later source seeded from the same import. Nested values retain
+  their identity.
 - **ST-2b (Equation results).** A structured equation result is compared per
   path with its previous value (E-6): equal → cut, keep old identity;
   otherwise the root changed. With a key (ST-4) the result is reconciled

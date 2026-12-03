@@ -218,6 +218,7 @@ fn signature_stub(sig: &ModSig) -> String {
         .iter()
         .map(|(n, x)| match x {
             ExportSig::Type => format!("export type {n} = any;"),
+            ExportSig::Comp { .. } if n == "default" => "export default function component(props: any): any;".into(),
             ExportSig::Comp { .. } => format!("export declare function {n}(props: any): any;"),
             _ => format!("export declare const {n}: any;"),
         })
@@ -540,6 +541,15 @@ impl Proj<'_> {
         if rest.is_empty() {
             return;
         }
+        if let [namespace] = rest.as_slice() {
+            if namespace.name == "*" {
+                let mut at = sp.start as usize;
+                let prefix = if namespace.type_only { "import type * as " } else { "import * as " };
+                let c = Code::of(ind).t(prefix).c(self.name(&namespace.alias, sp, &mut at)).t(" from ").t(&js_str(from)).t(";");
+                self.w.emit(c, *line);
+                return;
+            }
+        }
         if resolved.is_none() && declared.is_none() {
             // a JS module with no declaration: `any`
             let key = self.mod_path(from) + ".ts";
@@ -549,12 +559,22 @@ impl Proj<'_> {
             }
         }
         let mut at = sp.start as usize;
-        let def = rest.iter().find(|n| n.name == "default").map(|n| self.name(&n.alias, sp, &mut at));
+        // An .rx import applies the component, while the projected JS-facing default remains Main.
+        let rx_default = resolved.as_ref().and_then(|path| self.set.programs.get(path)).and_then(|p| {
+            p.decls.iter().find_map(|d| match d {
+                Decl::Component { name, is_default: true, .. } => Some(name.as_str()),
+                _ => None,
+            })
+        });
+        let def = rest.iter().find(|n| n.name == "default" && rx_default.is_none()).map(|n| self.name(&n.alias, sp, &mut at));
         let only_types = rest.iter().all(|n| n.type_only);
         let parts: Vec<Code> = rest
             .iter()
-            .filter(|n| n.name != "default")
+            .filter(|n| n.name != "default" || rx_default.is_some())
             .map(|n| {
+                if n.name == "default" {
+                    return Code::of(rx_default.unwrap()).t(" as ").c(self.name(&n.alias, sp, &mut at));
+                }
                 let mut part = Code::of(if n.type_only && !only_types { "type " } else { "" }).c(self.name(&n.name, sp, &mut at));
                 if n.name != n.alias {
                     part = part.t(" as ").c(self.name(&n.alias, sp, &mut at));
@@ -862,7 +882,7 @@ impl Proj<'_> {
                 Code::of("(").c(go!(l)).t(&format!(" {o} ")).c(go!(r)).t(")")
             }
             ExprKind::Cast { e: x, ty } => Code::of("(").c(go!(x)).t(" as ").t(ty).t(")"),
-            ExprKind::Un { op, e: x } => Code::of("(").t(op).t(if op == "typeof" { " " } else { "" }).c(go!(x)).t(")"),
+            ExprKind::Un { op, e: x } => Code::of("(").t(op).t(if matches!(op.as_str(), "typeof" | "void") { " " } else { "" }).c(go!(x)).t(")"),
         }
     }
     /// What `f` writes, as one piece of text (a closure's body).
@@ -925,7 +945,10 @@ impl Proj<'_> {
                     }
                     let name_at = (!at.span.is_none() && at.span.text(self.src) == at.name).then_some(at.span.start as usize);
                     a = a.t(" ").at(&at.name, name_at);
-                    if !matches!(at.e.k, ExprKind::Lit(Lit::Bool(true))) {
+                    let aria = at.name.starts_with("aria-") && !tag.contains('.') && !tag.as_bytes()[0].is_ascii_uppercase();
+                    if aria {
+                        a = a.t("={__.aria(").c(self.expr(&at.e, false, None)).t(")}");
+                    } else if !matches!(at.e.k, ExprKind::Lit(Lit::Bool(true))) {
                         a = a.t("={").c(self.expr(&at.e, is_handler(&at.name), None)).t("}");
                     }
                 }

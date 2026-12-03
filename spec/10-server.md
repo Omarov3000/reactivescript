@@ -248,9 +248,11 @@ author writes, and Solid's runtime parity (CP-1b), which `ref/ssr/` tests.
   `window`, `document`, `navigator`, `location`, `localStorage`,
   `sessionStorage`, `setTimeout`, `clearTimeout`, `setInterval`,
   `clearInterval`, `requestAnimationFrame`, `cancelAnimationFrame`,
-  `queueMicrotask`, `Date`, `performance`, `Math.random`, `crypto`, and
-  `structuredClone` are bound only in effect, action, and event-handler
-  bodies. Those bodies run on the client. Other host values enter through
+  `queueMicrotask`, `Date`, `performance`, `Math.random`, `crypto`,
+  `structuredClone`, and the standard ECMAScript error constructors
+  (`Error`, `AggregateError`, `EvalError`, `RangeError`, `ReferenceError`,
+  `SyntaxError`, `TypeError`, `URIError`, `SuppressedError`) are bound only
+  in effect, action, and event-handler bodies. Those bodies run on the client. Other host values enter through
   imports. DOM interface names are available in type annotations.
 - **SV-7b (Client questions).** An equation that awaits `client` JS (12
   SF-5b) is not asked on the server. Its reader shows what holds it there:

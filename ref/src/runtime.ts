@@ -195,7 +195,14 @@ export class Runtime {
       if (d.k === "context") region.scope.set(d.name, { context: d, home: region, dflt: null });
       if (d.k === "server") region.scope.set(d.name, { constant: this.serverFn(d, region) });
       if (d.k === "eq") { const sf = unwrapServer(d.e); if (sf) this.serverNames.set(sf, d.name); }   // SF-1d: its flights are named by the equation
-      if (d.k === "fn") region.scope.set(d.name, { fn: d, home: region }); if (d.k === "component") region.scope.set(d.name, { comp: d, home: region }); if (d.k === "action") region.scope.set(d.name, { action: d, home: region }); }
+      if (d.k === "fn") region.scope.set(d.name, { fn: d, home: region });
+      if (d.k === "component") {
+        const binding = { comp: d, home: region };
+        region.scope.set(d.name, binding);
+        if (d.isDefault) region.scope.set("default", binding);
+      }
+      if (d.k === "action") region.scope.set(d.name, { action: d, home: region });
+    }
     for (const d of decls) {                                           // E-7: equations are a system
       if (d.k === "eq" && !this.instantiates(d.e, region)) { const n = this.mkNode("eq", d.name, region, rt => rt.evalExpr(d.e, region)); n.deferred = !!d.deferred; n.keyBy = d.key ?? null; region.scope.set(d.name, n); }
       if (d.k === "provide") { const b = d.e.k === "id" ? region.lookup(d.e.name) : undefined; region.provided.set(this.ctxNamed(d.name, region), b instanceof Node ? b : this.mkNode("eq", `provide ${d.name}`, region, rt => rt.evalExpr(d.e, region))); }   // a provided source is the source (O-4)
@@ -440,7 +447,7 @@ export class Runtime {
           i.node.heldOn = null;
           if (i.shown === null && [...i.node.lanes].some(l => this.heldLanes.has(l))) {                                   // D-25: mounted mid-hold: shows the committed world
             this.committedView = true; i.node.evaluated = false; i.node.state = "dirty";
-            try { i.shown = fmt(this.pull(i.node)); } finally { this.committedView = false; i.node.evaluated = false; i.node.state = "dirty"; }
+            try { i.shown = markupText(this.pull(i.node)); } finally { this.committedView = false; i.node.evaluated = false; i.node.state = "dirty"; }
           }
           return;
         }
@@ -473,8 +480,8 @@ export class Runtime {
           if (lb && lb.armed && !i.node.hasCommitted) { this.bornHeldOwn.push({ reader: i.node, lb }); lb.bornCandidates++; }   // D-25: born held if this instant ends up held — decided after the hold decision
           i.node.heldOn = this.find(this.instant); return;
         }
-        if (ownServed) { i.node.heldOn = this.find(this.instant); holding.push(i.node); i.shown = fmt(v); return; }        // served this change's own flight: publishes committed-derived text, holds the change (S-solid-27)
-        i.node.heldOn = null; i.shown = fmt(v); return;                                                                    // only committed / served values: shows now (Solid D-3)
+        if (ownServed) { i.node.heldOn = this.find(this.instant); holding.push(i.node); i.shown = markupText(v); return; }        // served this change's own flight: publishes committed-derived text, holds the change (S-solid-27)
+        i.node.heldOn = null; i.shown = markupText(v); return;                                                                    // only committed / served values: shows now (Solid D-3)
       }
       case "el": { for (const a of i.attrs) this.pull(a.node); for (const c of i.children) this.settleItem(c, holding, boundary); return; }
       case "mif": {
@@ -565,7 +572,7 @@ export class Runtime {
         if (val instanceof ViewValue) { this.commit(val, g); i.shown = null; return; }
         if (i.node.heldOn !== null) return;                             // still held on another group: keeps what it showed
         if (i.node.lane && this.laneHeld(i.node)) return;   // H-7: its lane is held: keeps what it showed
-        if (val instanceof PendingVal) { i.shown = i.shown ?? ""; } else i.shown = fmt(val); return;
+        if (val instanceof PendingVal) { i.shown = i.shown ?? ""; } else i.shown = markupText(val); return;
       }
       case "el": { for (const c of i.children) this.commitItem(c, g); return; }
       case "mif": {
@@ -617,7 +624,7 @@ export class Runtime {
   private patchItem(i: VItem) {
     switch (i.k) {
       case "read": { if (i.node.value instanceof ViewValue) return this.patchLanes(i.node.value);   // children rendered by a component (found by S-app-shop)
-        if (i.node.lane && i.node.heldOn === null && !(i.node.value instanceof PendingVal) && !this.laneHeld(i.node)) i.shown = fmt(i.node.value); return; }
+        if (i.node.lane && i.node.heldOn === null && !(i.node.value instanceof PendingVal) && !this.laneHeld(i.node)) i.shown = markupText(i.node.value); return; }
       case "el": { for (const c of i.children) this.patchItem(c); return; }
       case "comp": return this.patchLanes(i.inst);
       case "mif": {
@@ -875,7 +882,7 @@ export class Runtime {
         const en = new Map(env); if (e.name) en.set(e.name, v.err);
         return this.ev(e.alt, region, en);
       }
-      case "un": { const v = this.ev(e.e, region, env); if (isAbsent(v)) return v; return e.op === "!" ? !v : -(v as number); }
+      case "un": { const v = this.ev(e.e, region, env); if (isAbsent(v)) return v; if (e.op === "void") return undefined; return e.op === "!" ? !v : -(v as number); }
       case "bin": {                                                    // R-5: inputs are static — an absent operand does not erase the others
         const l = this.ev(e.l, region, env);
         if (e.op === "&&") { if (isAbsent(l)) return l; return l ? this.ev(e.r, region, env) : l; }
@@ -1234,6 +1241,7 @@ export class Runtime {
   private allNodes(): Node[] { const out: Node[] = []; const walk = (r: Region) => { out.push(...r.nodes); for (const c of r.children) walk(c); }; walk(this.root); return out; }
 }
 
+const markupText = (value: unknown) => value === undefined ? "" : fmt(value);
 export const fmt = (v: unknown): string => v instanceof ErrVal ? "#error" : v instanceof PendingVal ? "#pending" : v === undefined ? "undefined" : typeof v === "string" ? v : JSON.stringify(v);
 const BIN: Record<string, (a: any, b: any) => unknown> = {
   "+": (a, b) => a + b, "-": (a, b) => a - b, "*": (a, b) => a * b, "/": (a, b) => a / b, "%": (a, b) => a % b,

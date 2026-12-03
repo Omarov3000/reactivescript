@@ -298,7 +298,9 @@ pub(crate) fn import_binding(set: &ModuleSet, path: &str, name: &str) -> ImportB
     let sig = set.signatures.get(path).and_then(|s| s.exports.get(name));
     result.is_type = matches!(sig, Some(ExportSig::Type));
     if let Some(program) = set.programs.get(path) {
-        let mut named = program.decls.iter().filter(|d| d.name() == Some(name));
+        let mut named = program.decls.iter().filter(|d| {
+            if name == "default" { matches!(d, Decl::Component { is_default: true, .. }) } else { d.name() == Some(name) }
+        });
         let first = named.next();
         result.is_type |= first.into_iter().chain(named).any(|d| matches!(d, Decl::TypeDecl { .. }));
         match first {
@@ -442,7 +444,11 @@ impl<'p> Gen<'p> {
         } else {
             let exported: Vec<&str> = p.decls.iter().filter(|d| d.exported() && !matches!(d, Decl::TypeDecl { .. })).filter_map(|d| d.name()).collect();
             let is_comp = |n: &str| p.decls.iter().any(|d| matches!(d, Decl::Component { name, .. } if name == n));
-            let tail = E::Obj(exported.iter().map(|n| Prop::Kv(Key::Str(n.to_string()), id(if is_comp(n) { cm(n) } else { mg(n) }))).collect());
+            let mut props: Vec<_> = exported.iter().map(|n| Prop::Kv(Key::Str(n.to_string()), id(if is_comp(n) { cm(n) } else { mg(n) }))).collect();
+            if let Some(Decl::Component { name, .. }) = p.decls.iter().find(|d| matches!(d, Decl::Component { is_default: true, .. })) {
+                props.push(Prop::Kv(Key::Str("default".into()), id(cm(name))));
+            }
+            let tail = E::Obj(props);
             let root = self.new_env(None);
             let mut inner = self.block(&p.decls, &[], root, Some(tail), false)?;
             body.append(&mut self.top);
@@ -1150,7 +1156,10 @@ impl<'p> Gen<'p> {
         let pair = || Pat::Arr(vec![b.js.clone(), b.w.clone().unwrap()]);
         match d {
             Decl::Source { name, init, question: false, key, .. } => {
-                let x = self.expr(init, env, &reactive())?;
+                let mut x = self.expr(init, env, &reactive())?;
+                if matches!(&init.k, ExprKind::Id(n) if self.lookup(env, n).is_some_and(|binding| binding.kind == Kind::Foreign)) {
+                    x = rtc("copySourceRoot", vec![x]);
+                }
                 let mut args = vec![str(name.clone()), rtc("untrack", vec![thunk(x)])];
                 let guessed = self.uses(UsageKind::Optimistic, name);
                 if guessed || key.is_some() {
@@ -2092,7 +2101,7 @@ impl<'p> Gen<'p> {
 }
 
 fn static_op(op: &str) -> &'static str {
-    const OPS: &[&str] = &["+", "-", "*", "/", "%", "**", "<", ">", "<=", ">=", "===", "!==", "&&", "||", "??", "!", "typeof", "in", "instanceof", "==", "!="];
+    const OPS: &[&str] = &["+", "-", "*", "/", "%", "**", "<", ">", "<=", ">=", "===", "!==", "&&", "||", "??", "!", "typeof", "void", "in", "instanceof", "==", "!="];
     OPS.iter().find(|o| **o == op).copied().unwrap_or_else(|| panic!("operator {op}"))
 }
 

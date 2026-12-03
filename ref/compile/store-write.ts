@@ -13,6 +13,17 @@ export function isStructuredStoreValue(value: unknown): value is object {
   return Array.isArray(value) || isRecord(value);
 }
 
+/** ST-2a: a source owns the root it can replace. Borrowed nested values retain identity. */
+export function copySourceRoot(value: unknown): unknown {
+  if (!isStructuredStoreValue(value) || $TARGET in value) return value;
+  const root = Array.isArray(value) ? new Array(value.length) : Object.create(Object.getPrototypeOf(value));
+  for (const key of Reflect.ownKeys(value)) {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    if (field?.enumerable) Object.defineProperty(root, key, field);
+  }
+  return root;
+}
+
 /** ST-1: retain foreign instances as opaque leaves before Solid ingests a plain store. */
 export function preserveStoreValue<T>(value: T): T {
   if (!value || typeof value !== "object") return value;

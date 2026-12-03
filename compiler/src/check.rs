@@ -46,7 +46,8 @@ pub(crate) const PURE_GLOBALS: &[&str] = &["Object", "Array", "Math", "JSON", "N
 pub(crate) const HOST_GLOBALS: &[&str] = &[
     "window", "document", "navigator", "location", "localStorage", "sessionStorage", "setTimeout", "clearTimeout",
     "setInterval", "clearInterval", "requestAnimationFrame", "cancelAnimationFrame", "queueMicrotask", "Date",
-    "performance", "crypto", "structuredClone",
+    "performance", "crypto", "structuredClone", "Error", "AggregateError", "EvalError", "RangeError",
+    "ReferenceError", "SyntaxError", "TypeError", "URIError", "SuppressedError",
 ];
 
 /// EF-5's cleanup shapes: a `return` of a closure anywhere in the body, a closure as its last expression, or an expression body that is one.
@@ -1539,6 +1540,11 @@ impl<'a> Checker<'a> {
             self.err("IMPORT_ROW_MISMATCH", "MO-8", format!("{}'s rows are declared in {}: `fails` on the import cannot restate them", from, file));
         }
         for ImportName { name, alias, type_only } in names {
+            if name == "*" {
+                self.err("IMPORT_ROW_MISMATCH", "MO-8", format!("{} has declared ReactiveScript rows: import the names you use", from));
+                self.bind(env, alias, Sym::new(SymKind::Import, alias, region, line));
+                continue;
+            }
             let Some(x) = decls.iter().find(|y| y.name() == name) else {
                 self.err("NOT_EXPORTED", "MO-8", format!("{} declares no export {} (declare it, or it is not {}'s)", file, name, from));
                 let mut s = Sym::new(SymKind::Import, alias, region, line);
@@ -1677,6 +1683,9 @@ impl<'a> Checker<'a> {
                 }
                 _ => continue,
             };
+            if matches!(d, Decl::Component { is_default: true, .. }) {
+                exports.insert("default".into(), x.clone());
+            }
             exports.insert(name.to_string(), x);
         }
         ModSig { file: self.opts.file.clone().unwrap_or_default(), exports }
@@ -4610,13 +4619,14 @@ impl<'a> Checker<'a> {
             }
             for cl in &f.cls {
                 for p in self.pf(acomp, &field) {
-                    if let Some((_, tname)) = &p.term {
+                    if let Some((declaration, tname)) = &p.term {
                         if esc_f(&p.chain, cl) {
                             self.line = aline;
+                            let action = if *declaration > 0 { format!("{tname} on line {declaration}") } else { tname.clone() };
                             self.err(
                                 "UNCAUGHT_ACTION_FAILURE",
                                 "R-f-6",
-                                format!("action {} in <{}> reads props.{}, which can fail with {} here (line {}), and does not catch it", tname, atag, field, cl, aline),
+                                format!("action {action} reads a value supplied through <{atag} {}> that can fail with {cl}. Catch the failure inside the action", arg_show(&field)),
                             );
                         }
                         continue;

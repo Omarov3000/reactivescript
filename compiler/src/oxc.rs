@@ -168,6 +168,9 @@ impl<'a> Build<'a> {
             S::ImportNamed(names, src) => Statement::new_import_declaration(
                 SPAN,
                 Some(self.vec(names.iter().map(|(name, local)| {
+                    if name == "*" {
+                        return ImportDeclarationSpecifier::new_import_namespace_specifier(self.leaf(), BindingIdentifier::new(SPAN, self.s(local), b), b);
+                    }
                     ImportDeclarationSpecifier::new_import_specifier(
                         self.leaf(),
                         ModuleExportName::new_identifier_name(SPAN, self.s(name), b),
@@ -319,6 +322,7 @@ impl<'a> Build<'a> {
                     "-" => UnaryOperator::UnaryNegation,
                     "+" => UnaryOperator::UnaryPlus,
                     "typeof" => UnaryOperator::Typeof,
+                    "void" => UnaryOperator::Void,
                     op => panic!("unary operator {op}"),
                 },
                 self.expr(x),

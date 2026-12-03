@@ -676,7 +676,14 @@ fn params_typed(c: &mut Cursor) -> R<(Vec<String>, Vec<Option<String>>)> {
     let mut ptypes = vec![];
     while !c.starts_with(")") {
         params.push(c.ident_or("param")?);
-        ptypes.push(opt_type(c, false)?);
+        c.ws(false);
+        ptypes.push(if c.eat(":") {
+            c.ws(true);
+            // The closing parameter delimiter ends its type, including top-level function arrows.
+            Some(parse_type(c, false, true)?)
+        } else {
+            None
+        });
         c.ws(true);
         if !c.eat(",") {
             break;
@@ -983,6 +990,13 @@ fn parse_decl_at(c: &mut Cursor) -> R<Decl> {
                 c.ws(true);
             }
             c.expect("}")?;
+        } else if c.eat("*") {
+            c.ws(true);
+            if !c.keyword("as") {
+                return c.fail("as");
+            }
+            c.ws(true);
+            names.push(ImportName { name: "*".into(), alias: c.ident_or("namespace alias")?, type_only: types_only });
         } else {
             let name = c.ident_or("import name")?;
             names.push(ImportName { name: "default".into(), alias: name, type_only: types_only });
@@ -996,6 +1010,9 @@ fn parse_decl_at(c: &mut Cursor) -> R<Decl> {
             ExprKind::Lit(Lit::Str(s)) => s,
             _ => return c.fail("module path"),
         };
+        if names.iter().any(|name| name.name == "*") && (from.ends_with(".rx") || (from.starts_with('.') && from.ends_with("/api"))) {
+            return c.fail("namespace imports are for JavaScript or TypeScript libraries; import the names you use here");
+        }
         let save = c.i;
         c.ws(false);
         let mk = |fails| Decl::Import { names, from, pure, side, line, span: Span::NONE, fails, resolved: None, declared: None, declared_errors: None, declared_pure: None, declared_side: None };
@@ -1695,6 +1712,8 @@ fn parse_unary(c: &mut Cursor) -> R<Expr> {
     }
     let op = if c.keyword("typeof") {
         Some("typeof")
+    } else if c.keyword("void") {
+        Some("void")
     } else if c.eat("!") {
         Some("!")
     } else if c.peek() == '-' && !matches!(c.peek_at(1), '>' | '-') {

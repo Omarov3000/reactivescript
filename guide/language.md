@@ -53,6 +53,7 @@ such as `/\s+/u`, computed record keys such as `{ [id]: value }`, and optional c
 are kept for type checking and erased from JavaScript. A conditional's `?` may start the next line. Use `new C(args)` inside an action,
 effect, or event-handler body. For an equation, construct the value in a plain JS or TypeScript function and import it.
 Arrow parameters and results can carry TypeScript types, as in `(value: string): number => value.length`.
+An action parameter can take a function type directly, as in `action run(next: (id: string) => void) { … }`.
 
 | Form | Meaning |
 | --- | --- |
@@ -96,6 +97,8 @@ component IssueList(props: { issues: Issue[] }) {
 - Text follows JSX: line breaks between elements are not text. Write `{" "}` for a space between elements.
   In a child expression, `{"first\nsecond"}` supplies an actual newline. Quoted attributes and template
   literals also decode string escapes. Raw markup text keeps backslashes.
+- An omitted optional view prop contributes no content when rendered as a child.
+  Use `str(value)` if you want to display the word `undefined`.
 - Events: `onClick={() => { … }}`, `onInput={(e) => { name := e.target.value }}`. An input shows a source with
   `value={name}`.
 
@@ -111,6 +114,8 @@ effect (count) { log($0) }   // runs after `count` changes; `$0` is its value (a
 
 - A write is `x := v`, `x.field := v`, `xs[i].done := v`, or functional `x := old => …` (applied to the slot as it
   stands at the write).
+- A plain record or array used directly from a JS/TS import seeds a fresh
+  source root for each mount. Its nested values are shared.
 - Arrays and plain objects track by field. A `Map`, `Set`, `Date`, or other class instance is held by
   reference, including when nested in a store. A write to the containing slot publishes a replacement.
 - In a keyed source, `rows[i] := nextRow` updates the existing row when the key stays the same. Only readers of
@@ -119,7 +124,8 @@ effect (count) { log($0) }   // runs after `count` changes; `$0` is its value (a
   use array methods).
 - `Object`, `Array`, `Math` except `random`, `JSON`, `Number`, `String`, `Boolean`, `Symbol`, and the static
   functions of `Promise` work anywhere. Host globals such as `window`, `document`, timers, `Date`,
-  `Math.random`, `crypto`, and `structuredClone` work in effect, action, and event-handler bodies.
+  `Math.random`, `crypto`, `structuredClone`, and the standard error
+  constructors such as `Error` and `TypeError` work in effect, action, and event-handler bodies.
   DOM interface names such as `HTMLInputElement` work in type annotations. `log(…)` prints.
 - Reading a source gives its value at the start of the run: after `x := v`, `x` still reads the old value. Keep the
   new value in a local (`let n = count + 1; count := n`).

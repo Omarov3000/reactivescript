@@ -119,6 +119,21 @@ The app mounts a program with `createApp` from `@reactivescript/runtime`
 
 Server rendering in Vite needs a request-scoped app for server functions to run in.
 
+### TypeScript consumers of named exports
+
+A wildcard `declare module "*.rx"` provides the same declarations for every
+file and cannot describe their named exports. Keep the output of
+`analyze(file, source, prelude).code` virtual at `file.rx.tsx` so TypeScript can
+resolve component signatures without creating generated source files.
+
+An ordinary JS or TypeScript caller sees the Vite entry wrapper. For example,
+the wrapper exported as `Row` takes the runtime app and then the component's
+props. Resolve that caller to a virtual declaration of
+`(app: App) => typeof Component`, where `Component` is the projected `Row`.
+An .rx caller uses the component projection directly for markup. The
+compiler host controls which virtual file each caller sees, and the Vite
+plugin supplies the runtime module.
+
 ### Releasing
 
 A release is a version bump merged to `main`: `npm version <patch|minor>

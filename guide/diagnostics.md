@@ -826,7 +826,10 @@ export default component App() {
 
 ### UNCAUGHT_ACTION_FAILURE
 
-An action catches its own failures (R-f-6): a handler cannot, since it does not await the action. Put a
+An action catches its own failures (R-f-6). An error boundary around
+the component handles its view reads. A named action still handles its own
+reads. When a prop is forwarded, the diagnostic identifies the action and
+the application that supplied the fallible value. Put a
 `try { … } catch (e) { … }` in the body, or `catch (e) => alt` on the `await`.
 
 ```rx before

@@ -1,7 +1,7 @@
 import { aria } from "./dom-attributes.ts";
 import { event } from "./event-handlers.ts";
 import { pureMath } from "./js-globals.ts";
-import { assignDraft, isStructuredStoreValue, pathWrite, preserveStoreValue } from "./store-write.ts";
+import { assignDraft, copySourceRoot, isStructuredStoreValue, pathWrite, preserveStoreValue } from "./store-write.ts";
 import { componentValue, ComponentValue, foreignProps, foreignValue, missingContext } from "./component-values.ts";
 import { readSnapshot } from "./store-snapshot.ts";
 // The runtime the compiled modules call (`__rt`). Thin wrappers over solid-js 2.0 that carry the lowering
@@ -182,6 +182,7 @@ export function createApp(opts: { api?: Record<string, (...a: any[]) => unknown>
     dset(name: string, keys: (string | number)[], v: unknown, guess = false) { const w = app.lookup(name).w; if (!w) throw new Error(`W-1: write to non-source ${name}`); if (guess) w.guess(v, keys); else if (keys.length) w.path(keys, v); else w.set(v); },
 
     // ---- declarations ----
+    copySourceRoot,
     /** `source x := e`: atomic → a signal; structured → a store behind a signal slot, so the root can be replaced (ST-1, ST-2a). */
     /** With a guess written to it (AC-3), the writable is the truth and an optimistic layer derives from it: plain writes
      *  go to the truth, guesses to the layer, and each guess ends when its action's hold commits, showing the truth then. */
@@ -356,7 +357,7 @@ export function createApp(opts: { api?: Record<string, (...a: any[]) => unknown>
 
     // ---- views: compiled JSX (compile/jsx.ts) calls the renderer; these are the two helpers it calls on __rt ----
     /** `{e}`: a view is inserted as it is; any other value is formatted (the frame's text). */
-    show: (v: unknown) => isView(v) ? v : fmt(v),
+    show: (v: unknown) => v === undefined || isView(v) ? v : fmt(v),
     /** `errored fallback(e: A | B)`: a failure of another class passes to the boundary above (R-f-4) — the fallback hands it out
      *  and a memo throws it there (a rethrow from the fallback itself did not recover until solidjs/solid#4277: ref/oracle/repros/dv7-rethrow.mjs). */
     TypedErrored(props: { classes: unknown[]; fallback: (err: Acc) => unknown; children: unknown }) {

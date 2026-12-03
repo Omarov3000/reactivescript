@@ -30,6 +30,8 @@ see the list at the end.
   component, `export default component App() { … }`: the runtime mounts it,
   as Solid's `render(() => <App />, el)`. A module imported for its exports
   may have a default component too; it is a component like any other.
+  An .rx import such as `import Panel from "./panel.rx"` binds that component
+  and applies it in markup. A JavaScript entry import still mounts the app.
 - **MO-1d.** [taken by default 2026-10-27] A declaration in a nested block
   may not shadow a name an import bound (`SHADOWED_IMPORT`): rename one,
   `import { filter as keep }`. A declaration that hides an imported
@@ -180,6 +182,10 @@ export component Save(props: { v: unrendered action go catches(nothing) })
   ES import in the compiled module, for the bundler to resolve; no
   `package.json` `#imports` alias is needed. The one exception is `./api`,
   which is the app's injected API (`createApp({ api })`, CP-4).
+  A JS or TS library without a .d.rx declaration also supports
+  `import * as Library from "library"`. Apply a component member as
+  `<Library.Component />`; its TypeScript declaration checks the props.
+  Imports through a .d.rx boundary name the exports whose rows they use.
 
 ## MO-9 — A signature read in place of its module
 

@@ -36,9 +36,15 @@ A standalone `.d.rx` file is checked with the declaration grammar. It has no exe
 - **A package that doesn't:** re-export what you use from a local file and declare that:
   `export { createMediaQuery } from "@solid-primitives/media"` in `./media.js`, then `./media.d.rx` as above.
 
+A .rx file can import another .rx module's default component with
+`import Panel from "./panel.rx"` and apply it with `<Panel />`. JavaScript's
+default import of an app entry is the function used to mount the app.
+
 ## Use a Solid component
 
-Import a Solid component by its name and apply it as a tag. Its TypeScript declaration supplies the prop types,
+Import a Solid component by its name and apply it as a tag. For a JS/TS
+library without a .d.rx file, a namespace import also works. Write
+`import * as Library from "library"` and apply `<Library.Component />`. Its TypeScript declaration supplies the prop types,
 including event handlers and children. A declaration file for ReactiveScript primitives is unnecessary.
 When a Solid API accepts a component as a renderer, pass the ReactiveScript component as the callback value.
 For example, pass `itemComponent={SelectOption}` to a select library. Each call creates an independent region
