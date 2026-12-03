@@ -1,5 +1,5 @@
 import { createRenderEffect } from "solid-js";
-export { createComponent, Errored, For } from "solid-js";
+export { createComponent, Errored, For, Loading } from "solid-js";
 
 export const calls = [];
 export function createElement(tag, props) {

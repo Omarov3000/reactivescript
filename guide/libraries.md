@@ -36,6 +36,12 @@ A standalone `.d.rx` file is checked with the declaration grammar. It has no exe
 - **A package that doesn't:** re-export what you use from a local file and declare that:
   `export { createMediaQuery } from "@solid-primitives/media"` in `./media.js`, then `./media.d.rx` as above.
 
+An action can load a JS or TypeScript module on demand with
+`let writer = await import("./writer.js")`. Use a string literal and read the
+module's exports through the returned namespace, such as `await writer.save()`.
+The exports use the usual foreign-module types and `.d.rx` rows. Handle a failed
+load inside the action with `try` / `catch` or the action's await-catch form.
+
 A .rx file can import another .rx module's default component with
 `import Panel from "./panel.rx"` and apply it with `<Panel />`. JavaScript's
 default import of an app entry is the function used to mount the app.

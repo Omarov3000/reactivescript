@@ -299,13 +299,19 @@ class Gen {
     if (d.k === "provide") {
       const b = d.e.k === "id" ? env.lookup(d.e.name) : undefined;
       const hoisted = b?.kind === "src" ? "" : this.hoistAll([d.e], env, pad).map(x => x + "\n").join("");
-      const entry = b?.kind === "src" ? `{ get: ${b.js}, w: ${b.w} }` : `{ get: __rt.memo(null, () => ${this.expr(d.e, env, { imp: false })}) }`;
+      const entry = b?.kind === "src" ? `{ get: ${b.js}, w: ${b.w} }`
+        : d.e.k === "rec" && d.e.fields.every(field => "key" in field) ? `{ value: ${this.contextRecord(d.e.fields, env)} }`
+        : `{ get: __rt.memo(null, () => ${this.expr(d.e, env, { imp: false })}) }`;
       return `${hoisted}${pad}__rt.provide(${this.ref(d.name, env, { imp: false })}, ${entry});`;
     }
     const b = env.vars.get((d as { name: string }).name)!;
     const hoist = d.k === "source" && d.question ? this.hoist(d.name, d.init, env, pad) : d.k === "eq" && d.e.k !== "draft" ? [this.hoist(d.name, d.e, env, pad), this.hoistCatches(d.name, d.e, env, pad)].filter(Boolean).join("\n") : "";
     if (hoist) return hoist + "\n" + this.value1(d, env, ind, b);
     return this.value1(d, env, ind, b);
+  }
+
+  private contextRecord(fields: { key: string; v: Expr }[], env: Env): string {
+    return `{ ${fields.map(field => `get ${J(field.key)}() { return ${this.expr(field.v, env, { imp: false })}; }`).join(", ")} }`;
   }
   /** 07 §3 / R-1: each `await` that is not the equation's result is its own async memo, asked only while the conditions that
    *  reach it hold (E-11, ref/src/awaits.ts); the equation reads it where the `await` was. */

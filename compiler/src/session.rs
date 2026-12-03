@@ -1,6 +1,6 @@
 //! An app compilation session. The loader and emitter still determine the same graph order and generated names as app().
 use crate::app::{compile_error, diagnostics, parse_diagnostics, read_disk};
-use crate::ast::{Decl, Program, Side};
+use crate::ast::{Decl, DynamicImportTarget, Program, Side};
 use crate::check::{check_modules, imported_paths, Checker, Diagnostic, ModuleNeeds, Opts};
 use crate::emit::{compile_linked, emit_module, import_binding, Counters, ImportBinding, Target};
 use crate::modules::{join_path, load_with_parser, ModuleParser, ModuleSet};
@@ -46,7 +46,8 @@ fn reuse_resolutions(old: &Program, new: &mut Program) -> bool {
             _ => None,
         }
     }
-    if !old.decls.iter().filter_map(from).eq(new.decls.iter().filter_map(from)) {
+    if !old.decls.iter().filter_map(from).eq(new.decls.iter().filter_map(from))
+        || !old.dynamic_imports.keys().eq(new.dynamic_imports.keys()) {
         return false;
     }
     let mut resolutions = import_resolutions(old);
@@ -60,6 +61,7 @@ fn reuse_resolutions(old: &Program, new: &mut Program) -> bool {
             *declared_side = link.side;
         }
     }
+    new.dynamic_imports.clone_from(&old.dynamic_imports);
     true
 }
 
@@ -108,6 +110,10 @@ impl Module {
                 }
             }
         }
+        self.declarations.extend(program.dynamic_imports.values().filter_map(|target| match target {
+            DynamicImportTarget::Foreign(Some(path)) => Some(path.clone()),
+            _ => None,
+        }));
     }
 
     fn inputs(&self, signatures: &Signatures, declarations: &HashMap<String, u64>) -> Vec<u64> {
@@ -304,7 +310,10 @@ impl Session {
             let module = self.modules.entry(path.clone()).or_default();
             let program = &next.programs[path];
             let same_source = self.set.as_ref().is_some_and(|old| old.sources.get(path) == next.sources.get(path));
-            if !same_source || !import_resolutions(&self.set.as_ref().unwrap().programs[path]).eq(import_resolutions(program)) {
+            if !same_source || self.set.as_ref().is_some_and(|old| {
+                let prior = &old.programs[path];
+                prior.dynamic_imports != program.dynamic_imports || !import_resolutions(prior).eq(import_resolutions(program))
+            }) {
                 module.update(program, self.revision);
             }
         }
@@ -347,7 +356,7 @@ impl Session {
                 self.stats.checked += 1;
                 let mut checker = Checker::new(Opts {
                     sigs: &self.signatures.values, file: Some(path.clone()),
-                    declarations: &set.declarations, spa: self.spa,
+                    declarations: &set.declarations, dynamic_imports: &set.programs[path].dynamic_imports, spa: self.spa,
                 });
                 checker.run(&set.programs[path]);
                 let signature = checker.signature(&set.programs[path]);

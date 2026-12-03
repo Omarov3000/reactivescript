@@ -95,10 +95,11 @@ pub struct Cursor<'a> {
     pub pending: Vec<Stmt>,
     /// `$$n`: the bound value of a destructuring whose right side is not a name (RG-4b)
     pub temps: usize,
+    dynamic_imports: indexmap::IndexMap<String, DynamicImportTarget>,
 }
 impl<'a> Cursor<'a> {
     pub fn new(src: &'a str) -> Self {
-        Cursor { src, i: 0, recover: false, errors: vec![], pending: vec![], temps: 0 }
+        Cursor { src, i: 0, recover: false, errors: vec![], pending: vec![], temps: 0, dynamic_imports: indexmap::IndexMap::new() }
     }
     fn check_error_budget(&self) -> R<()> {
         if self.errors.len() >= MAX_PARSE_ERRORS {
@@ -370,10 +371,10 @@ pub fn parse_program(src: &str) -> R<Program> {
             _ => unreachable!(),
         };
         let el = Markup { kind: MarkupKind::El { tag: name, attrs: vec![], children: vec![] }, line: Some(line), span: Span::NONE };
-        return Ok(Program { decls, view: vec![el], legacy_view: None });
+        return Ok(Program { decls, view: vec![el], legacy_view: None, dynamic_imports: c.dynamic_imports });
     }
     let legacy = !view.is_empty();
-    Ok(Program { decls, view, legacy_view: Some(legacy) })
+    Ok(Program { decls, view, legacy_view: Some(legacy), dynamic_imports: c.dynamic_imports })
 }
 
 /// CP-8e: an editor's parse. A declaration that does not parse is left out (the error recorded, the parse resumed at the
@@ -405,7 +406,7 @@ pub fn parse_program_recovering(src: &str) -> (Program, Vec<ParseError>) {
             match parse_markup(&mut c, Close::Top) {
                 Ok(view) if !view.is_empty() => {
                     c.errors.push(ParseError("line 1: markup at a module's top level (MO-1c)".into(), Some(at), None, "PARSE"));
-                    return (Program { decls, view, legacy_view: Some(true) }, c.errors);
+                    return (Program { decls, view, legacy_view: Some(true), dynamic_imports: c.dynamic_imports }, c.errors);
                 }
                 Ok(_) => break,
                 Err(error) => Some(error),
@@ -422,7 +423,7 @@ pub fn parse_program_recovering(src: &str) -> (Program, Vec<ParseError>) {
         Some(Decl::Component { name, line, .. }) => (vec![Markup { kind: MarkupKind::El { tag: name.clone(), attrs: vec![], children: vec![] }, line: Some(*line), span: Span::NONE }], None),
         _ => (vec![], Some(false)),
     };
-    (Program { decls, view, legacy_view }, c.errors)
+    (Program { decls, view, legacy_view, dynamic_imports: c.dynamic_imports }, c.errors)
 }
 /// On to the next line that starts at column 0 with something other than a closing brace (where a declaration may).
 fn skip_line(c: &mut Cursor) {
@@ -2006,6 +2007,18 @@ fn escape_hex(c: &mut Cursor, width: Option<usize>) -> R<u32> {
 fn parse_primary(c: &mut Cursor) -> R<Expr> {
     c.ws(true);
     let start = c.i;
+    if c.keyword("import") {
+        c.ws(true);
+        if c.eat("(") {
+            let args = parse_arguments(c)?;
+            let [Expr { k: ExprKind::Lit(Lit::Str(from)), .. }] = args.as_slice() else {
+                return Err(ParseError("import() requires one string-literal module specifier".into(), Some(start), None, "DYNAMIC_IMPORT_LITERAL"));
+            };
+            c.dynamic_imports.insert(from.clone(), DynamicImportTarget::Foreign(None));
+            return Ok(ex(start, ExprKind::DynamicImport(from.clone()), c));
+        }
+        c.i = start;
+    }
     if STYLE.is_match(c.rest()) {
         let line = c.line();
         c.i += "<style".len();

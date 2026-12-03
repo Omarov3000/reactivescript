@@ -1,7 +1,7 @@
 //! 09-modules: a program is a set of `.rx` modules (`ref/src/modules.ts`). The loader resolves each `.rx` import to a path,
 //! parses every module once, and orders them dependencies first (MO-1). A cycle is refused (MO-5).
 
-use crate::ast::{Decl, Program};
+use crate::ast::{Decl, DynamicImportTarget, Program};
 use crate::check::Diagnostic;
 use crate::parse::{parse_declarations, parse_program, JsDecl, ParseError};
 use crate::signature::{parse_signature, ModSig};
@@ -174,6 +174,17 @@ fn replace_js_ext(from: &str) -> String {
 }
 
 impl Loader<'_> {
+    fn read_declaration(&mut self, path: &str) -> Result<(), ParseError> {
+        if !self.declarations.contains_key(path) {
+            if let Some(src) = (self.read)(path) {
+                let ds = self.parser.declaration(path, &src)
+                    .map_err(|e| ParseError(format!("{}: {}", path, e.0), e.1, Some(path.to_owned()), e.3))?;
+                self.declarations.insert(path.to_owned(), ds);
+            }
+        }
+        Ok(())
+    }
+
     fn visit(&mut self, path: &str, stack: &[String]) -> Result<(), ParseError> {
         if self.state.get(path) == Some(&State::Done) {
             return Ok(());
@@ -200,12 +211,7 @@ impl Loader<'_> {
                 // MO-8: a JS module with a declaration file beside it
                 let dts = pkg.map(|file| format!("{}.d.rx", PKG_EXT.replace(&file, "")))
                     .unwrap_or_else(|| join_path(path, &(replace_js_ext(from) + ".d.rx")));
-                if !self.declarations.contains_key(&dts) {
-                    if let Some(src) = (self.read)(&dts) {
-                        let ds = self.parser.declaration(&dts, &src).map_err(|e| ParseError(format!("{}: {}", dts, e.0), e.1, Some(dts.clone()), e.3))?;
-                        self.declarations.insert(dts.clone(), ds);
-                    }
-                }
+                self.read_declaration(&dts)?;
                 if let Some(ds) = self.declarations.get(&dts) {
                     for binding in names.iter_mut() {
                         binding.type_only |= ds.iter().any(|d| matches!(d, JsDecl::Type { name, .. } if name == &binding.name));
@@ -258,6 +264,25 @@ impl Loader<'_> {
             let mut st = stack.to_vec();
             st.push(path.to_string());
             self.visit(&to, &st)?;
+        }
+        for (from, target) in &mut p.dynamic_imports {
+            let relative = from.starts_with('.') || from.starts_with('/');
+            let package = if relative { None } else { package_entry(path, from, &*self.read) };
+            if is_rx(from) || package.as_deref().is_some_and(is_rx) {
+                *target = DynamicImportTarget::ReactiveScript;
+                continue;
+            }
+            let declaration = if relative {
+                join_path(path, &(replace_js_ext(from) + ".d.rx"))
+            } else if let Some(file) = package {
+                format!("{}.d.rx", PKG_EXT.replace(&file, ""))
+            } else {
+                continue;
+            };
+            self.read_declaration(&declaration)?;
+            if self.declarations.contains_key(&declaration) {
+                *target = DynamicImportTarget::Foreign(Some(declaration));
+            }
         }
         self.programs.insert(path.to_string(), p);
         self.sources.insert(path.to_string(), src);

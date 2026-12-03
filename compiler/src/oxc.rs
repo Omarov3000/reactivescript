@@ -282,6 +282,7 @@ impl<'a> Build<'a> {
             E::Null => Expression::new_null_literal(SPAN, b),
             E::Member(..) | E::Index(..) | E::Call(..) => self.link(e),
             E::New(f, args) => Expression::new_new_expression(SPAN, self.expr(f), None, self.args(args), b),
+            E::DynamicImport(from) => Expression::new_import_expression(SPAN, self.expr(&E::Str(from.clone())), None, None, b),
             E::Arrow { params, body, is_async } => {
                 let body = match body {
                     Body::Expr(x) => ArrowFunctionBody::from(self.expr(x)),
@@ -340,14 +341,25 @@ impl<'a> Build<'a> {
             E::Obj(props) => Expression::new_object_expression(
                 SPAN,
                 self.vec(props.iter().map(|p| match p {
-                    Prop::Kv(k, v) => {
+                    Prop::Kv(k, v) | Prop::Get(k, v) => {
                         let computed = matches!(k, Key::Computed(_));
                         let key = match k {
                             Key::Ident(n) => PropertyKey::new_static_identifier(SPAN, self.s(n), b),
                             Key::Str(s) => PropertyKey::new_string_literal(SPAN, self.s(s), None, b),
                             Key::Computed(e) => PropertyKey::from(self.expr(e)),
                         };
-                        ObjectPropertyKind::new_object_property(SPAN, PropertyKind::Init, key, self.expr(v), false, false, computed, b)
+                        let (kind, value) = match p {
+                            Prop::Get(..) => (PropertyKind::Get, self.expr(&E::Func(Box::new(Func {
+                                name: None,
+                                params: vec![],
+                                directives: vec![],
+                                body: vec![S::Return(Some(v.clone()))],
+                                is_async: false,
+                                generator: false,
+                            })))),
+                            _ => (PropertyKind::Init, self.expr(v)),
+                        };
+                        ObjectPropertyKind::new_object_property(SPAN, kind, key, value, false, false, computed, b)
                     }
                     Prop::Spread(x) => ObjectPropertyKind::new_spread_property(SPAN, self.expr(x), b),
                 })),

@@ -1041,10 +1041,15 @@ impl<'p> Gen<'p> {
             let mut out = if src.is_some() { vec![] } else { self.hoist_all(&[e], env)? };
             let entry = match src {
                 Some(b) => obj(vec![("get", id(b.js.clone())), ("w", id(b.w.clone().unwrap()))]),
-                None => {
-                    let x = self.expr(e, env, &reactive())?;
-                    obj(vec![("get", rtc("memo", vec![E::Null, thunk(x)]))])
-                }
+                None => match &e.k {
+                    ExprKind::Rec(fields) if fields.iter().all(|field| matches!(field, crate::ast::Field::Kv { .. })) => {
+                        obj(vec![("value", self.context_record(fields, env)?)])
+                    }
+                    _ => {
+                        let x = self.expr(e, env, &reactive())?;
+                        obj(vec![("get", rtc("memo", vec![E::Null, thunk(x)]))])
+                    }
+                },
             };
             let c = self.reference(name, env, &reactive())?;
             out.push(sexpr(rtc("provide", vec![c, entry])));
@@ -1067,6 +1072,16 @@ impl<'p> Gen<'p> {
         }
         out.append(&mut self.value1(d, env, &b, register)?);
         Ok(out)
+    }
+
+    fn context_record(&mut self, fields: &[crate::ast::Field], env: Env) -> R<E> {
+        use crate::ast::Field;
+        let mut props = vec![];
+        for field in fields {
+            let Field::Kv { key, v } = field else { unreachable!() };
+            props.push(Prop::Get(Key::Str(key.clone()), self.expr(v, env, &reactive())?));
+        }
+        Ok(E::Obj(props))
     }
     /// 07 §3 / R-1: each `await` that is not the equation's result is its own async memo, asked only while the conditions that
     /// reach it hold (E-11, awaits.rs); the equation reads it where the `await` was.
@@ -1495,6 +1510,7 @@ impl<'p> Gen<'p> {
         let sub = Ctx { tail: false, ..ctx.clone() };
         Ok(match &e.k {
             ExprKind::Lit(l) => lit(l),
+            ExprKind::DynamicImport(from) => E::DynamicImport(from.clone()),
             ExprKind::View(view) => {
                 let rendered = self.region_fn(&[], std::slice::from_ref(&**view), env, None, None, None)?;
                 call(rendered, vec![])
@@ -1522,6 +1538,9 @@ impl<'p> Gen<'p> {
                 }
                 if ctx.imp {
                     let y = self.expr(x, env, &sub)?;
+                    if ctx.gen && matches!(&x.k, ExprKind::DynamicImport(_)) {
+                        return Ok(E::Yield(Box::new(y)));
+                    }
                     return Ok(if ctx.gen {
                         E::Yield(Box::new(rtc("awaited", vec![y])))
                     } else if ctx.is_async {

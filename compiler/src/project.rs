@@ -745,6 +745,7 @@ impl Proj<'_> {
             };
         }
         match &e.k {
+            ExprKind::DynamicImport(from) => Code::of("import(").t(&js_str(from)).t(")"),
             ExprKind::Lit(l) => {
                 let t = match l {
                     Lit::Regex { pattern, flags } => format!("/{pattern}/{flags}"),

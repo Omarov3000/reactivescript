@@ -100,6 +100,8 @@ error NotFound(id: number) => `no user ${id}`   // R-f-1: an error class; `NotFo
 ## 3. Expressions (02 §1, 04)
 
 TypeScript expression grammar verbatim, with these removals and additions.
+Dynamic `import("…")` takes one string-literal JS or TypeScript module specifier
+and is allowed only in imperative code of an action (`DYNAMIC_IMPORT_SCOPE`).
 
 Removed (unwritable, bin U): assignment and update operators (`=`, `+=`,
 `++`, …), `delete`, `this`, `function`

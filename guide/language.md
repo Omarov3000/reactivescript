@@ -64,6 +64,7 @@ An action parameter can take a function type directly, as in `action run(next: (
 | `await e catch (err) => alt` | `alt` is the answer when the `await` rejects (only after an `await`) |
 | `c ? a : throw NotFound(id)` | a failure as a value of an arm |
 | `use name` / `provide name = e` | context: the nearest provision above, read-only (provide actions to let readers write) |
+| `provide name = { a, b: e }` | each field is read on its own: a reader of `a` does not rerun when `b` changes. A field's expression runs on every read, so name a value that is built or costly as an equation first (`rows = items.filter(f)`, then `{ rows }`) |
 
 ## Markup
 

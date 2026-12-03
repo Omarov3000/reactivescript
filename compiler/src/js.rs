@@ -14,6 +14,7 @@ pub enum E {
     /// `f(args)`; an argument may be `E::Spread`
     Call(Box<E>, Vec<E>, bool),
     New(Box<E>, Vec<E>),
+    DynamicImport(String),
     /// `o.p`, `o?.p`
     Member(Box<E>, String, bool),
     /// `o[i]`, `o?.[i]`
@@ -56,6 +57,7 @@ pub enum Key {
 #[derive(Debug, Clone)]
 pub enum Prop {
     Kv(Key, E),
+    Get(Key, E),
     Spread(E),
 }
 

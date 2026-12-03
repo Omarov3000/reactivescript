@@ -217,6 +217,7 @@ struct Sym<'a> {
     kind: SymKind,
     binding_start: Option<u32>,
     imported_binding: Option<(String, String)>,
+    namespace: Option<&'a str>,
     name: String,
     region: RId,
     line: i64,
@@ -266,6 +267,7 @@ impl<'a> Sym<'a> {
             kind,
             binding_start: None,
             imported_binding: None,
+            namespace: None,
             name: name.to_string(),
             region,
             line,
@@ -314,6 +316,7 @@ struct Ctx {
     imperative: bool,
     in_fn: bool,
     in_action: bool,
+    import_in_action: bool,
     server: bool,
     host: bool,
     event: bool,
@@ -480,7 +483,7 @@ pub(crate) fn children<'a>(n: Node<'a>, paths: bool) -> Vec<Node<'a>> {
     let ss = |out: &mut Vec<Node<'a>>, ss: &'a [Stmt]| out.extend(ss.iter().map(Node::S));
     match n {
         Node::E(e) => match &e.k {
-            ExprKind::Lit(_) | ExprKind::Id(_) | ExprKind::Use(_) | ExprKind::StyleMap { .. } | ExprKind::View(_) => {}
+            ExprKind::Lit(_) | ExprKind::DynamicImport(_) | ExprKind::Id(_) | ExprKind::Use(_) | ExprKind::StyleMap { .. } | ExprKind::View(_) => {}
             ExprKind::Bin { l, r, .. } => out.extend([Node::E(l), Node::E(r)]),
             ExprKind::Un { e, .. } | ExprKind::Cast { e, .. } | ExprKind::Peek(e) | ExprKind::Latest(e) | ExprKind::Pending(e) | ExprKind::Spread(e) | ExprKind::Omit { e, .. } | ExprKind::Throw(e) => out.push(Node::E(e)),
             ExprKind::Pre { init, .. } => out.extend(init.iter().map(|x| Node::E(x))),
@@ -553,7 +556,7 @@ pub(crate) fn children<'a>(n: Node<'a>, paths: bool) -> Vec<Node<'a>> {
 pub(crate) fn free_names(e: &Expr, bound: &HashSet<String>, out: &mut IndexSet<String>) {
     let go = |x: &Expr, out: &mut IndexSet<String>| free_names(x, bound, out);
     match &e.k {
-        ExprKind::Lit(_) | ExprKind::Use(_) | ExprKind::View(_) => {}
+        ExprKind::Lit(_) | ExprKind::DynamicImport(_) | ExprKind::Use(_) | ExprKind::View(_) => {}
         ExprKind::Id(n) => {
             if !bound.contains(n) {
                 out.insert(n.clone());
@@ -946,6 +949,7 @@ pub struct Opts<'a> {
     pub sigs: &'a IndexMap<String, ModSig>,
     pub file: Option<String>,
     pub declarations: &'a IndexMap<String, Vec<JsDecl>>,
+    pub(crate) dynamic_imports: &'a IndexMap<String, DynamicImportTarget>,
     /// CN-3d: a client-only build (no SSR): a first load nothing holds shows nothing, so every reader that can have
     /// no value yet needs a `loading` region above it, as a client question's reader does (SV-7b).
     pub spa: bool,
@@ -1068,7 +1072,8 @@ pub fn check_modules(set: &ModuleSet, spa: bool) -> Checked {
     let mut models = IndexMap::new();
     let mut needs = IndexMap::new();
     for path in &set.order {
-        let r = check_with_signature(&set.programs[path], Opts { sigs: &sigs, file: Some(path.clone()), declarations: &set.declarations, spa });
+        let p = &set.programs[path];
+        let r = check_with_signature(p, Opts { sigs: &sigs, file: Some(path.clone()), declarations: &set.declarations, dynamic_imports: &p.dynamic_imports, spa });
         diags.extend(r.diags);
         sigs.insert(path.clone(), r.sig);
         models.insert(path.clone(), r.model);
@@ -2297,6 +2302,13 @@ impl<'a> Checker<'a> {
     fn expr(&mut self, e: &'a Expr, env: EId, ctx: Ctx, field: Option<&str>) {
         match &e.k {
             ExprKind::Lit(_) => {}
+            ExprKind::DynamicImport(from) => {
+                if !(ctx.imperative && (ctx.in_action || ctx.import_in_action) && !ctx.server) {
+                    self.err("DYNAMIC_IMPORT_SCOPE", "07", "import() is only allowed in imperative code of an action".into());
+                } else if matches!(self.opts.dynamic_imports.get(from), Some(DynamicImportTarget::ReactiveScript)) {
+                    self.err("DYNAMIC_IMPORT_MODULE", "07", "import() loads JS or TypeScript modules. Import .rx modules with a declaration".into());
+                }
+            }
             ExprKind::View(view) => self.markup(std::slice::from_ref(&**view), env, false),
             ExprKind::Id(name) => {
                 let s = self.resolve(name, env, ctx);
@@ -2425,6 +2437,7 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Member { o, p, .. } => {
+                self.check_namespace_member(o, p, env);
                 if !ctx.host && p == "random" && matches!(&o.k, ExprKind::Id(name) if name == "Math") && self.lookup(env, "Math").is_none() {
                     self.host_unbound("Math.random");
                 }
@@ -2435,6 +2448,9 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Index { o, i, .. } => {
+                if let ExprKind::Lit(Lit::Str(key)) = &i.k {
+                    self.check_namespace_member(o, key, env);
+                }
                 if !ctx.host && matches!(&i.k, ExprKind::Lit(Lit::Str(key)) if key == "random")
                     && matches!(&o.k, ExprKind::Id(name) if name == "Math") && self.lookup(env, "Math").is_none()
                 {
@@ -2567,7 +2583,7 @@ impl<'a> Checker<'a> {
                     }
                     // AC-1b: an arrow that guesses, or writes and awaits, is an action
                     let why = if ctx.server { None } else { inferred_action(ss) };
-                    self.stmts(ss, inner, Ctx { host, server: ctx.server, in_action: why.is_some(), ..Ctx::imperative() });
+                    self.stmts(ss, inner, Ctx { host, server: ctx.server, in_action: why.is_some(), import_in_action: ctx.in_action || ctx.import_in_action, ..Ctx::imperative() });
                     if let Some(w) = why {
                         self.actions.push(ActionRec { name: format!("inferred here (AC-1b: {})", trigger_text(w)), body: ss, env: inner, line: self.line });
                     }
@@ -2576,7 +2592,7 @@ impl<'a> Checker<'a> {
                     }
                     return;
                 }
-                self.expr(body, inner, Ctx { host, event: false, in_action: false, ..ctx }, None);
+                self.expr(body, inner, Ctx { host, event: false, in_action: false, import_in_action: ctx.in_action || ctx.import_in_action, ..ctx }, None);
             }
             ExprKind::Draft { seed, body } => {
                 self.expr(seed, env, ctx, None);
@@ -2658,6 +2674,7 @@ impl<'a> Checker<'a> {
                     let captures = self.stored(e, env, &mut HashSet::new(), false);
                     let ret = self.stored(e, env, &mut HashSet::new(), true);
                     let mut sym = Sym::new(SymKind::Value, name, region, self.line);
+                    sym.namespace = self.namespace_of(e, env);
                     sym.captures = captures;
                     sym.ret_captures = Some(ret);
                     let id = self.new_sym(sym);
@@ -4207,6 +4224,28 @@ impl<'a> Checker<'a> {
             }
         }
     }
+    fn namespace_of(&self, e: &Expr, env: EId) -> Option<&'a str> {
+        match &e.k {
+            ExprKind::Await { e, .. } => {
+                let ExprKind::DynamicImport(from) = &e.k else { return None };
+                let DynamicImportTarget::Foreign(Some(path)) = self.opts.dynamic_imports.get(from)? else { return None };
+                Some(path)
+            }
+            ExprKind::Id(name) => self.syms[self.lookup(env, name)?].namespace,
+            ExprKind::Cast { e, .. } => self.namespace_of(e, env),
+            ExprKind::Catch { e, alt, .. } if matches!(&alt.k, ExprKind::Lit(Lit::Undefined | Lit::Null)) => self.namespace_of(e, env),
+            _ => None,
+        }
+    }
+
+    fn check_namespace_member(&mut self, receiver: &Expr, name: &str, env: EId) {
+        if let Some(path) = self.namespace_of(receiver, env) {
+            if !self.opts.declarations[path].iter().any(|d| d.name() == name && !matches!(d, JsDecl::Type { .. })) {
+                self.err("NOT_EXPORTED", "MO-8", format!("{} declares no value export {}", path, name));
+            }
+        }
+    }
+
     /// R-f-8: what an awaited value's promise may reject with.
     fn rejects(&mut self, e: &'a Expr, env: EId, seen: &mut HashSet<SId>) -> IndexSet<String> {
         fn root(x: &Expr) -> &Expr {
@@ -4224,6 +4263,21 @@ impl<'a> Checker<'a> {
                 a
             }
             ExprKind::Call { f, args, .. } => {
+                let member = match &f.k {
+                    ExprKind::Member { o, p, .. } => Some((o, p)),
+                    ExprKind::Index { o, i, .. } => match &i.k {
+                        ExprKind::Lit(Lit::Str(key)) => Some((o, key)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((receiver, name)) = member {
+                    if let Some(path) = self.namespace_of(receiver, env) {
+                        if let Some(JsDecl::Fn { rejects: Some(rejects), .. }) = self.opts.declarations[path].iter().find(|d| d.name() == name) {
+                            return rejects.iter().cloned().collect();
+                        }
+                    }
+                }
                 let r = root(f);
                 if let ExprKind::Id(fname) = &f.k {
                     if fname == "until" && self.lookup(env, "until").is_none() {
@@ -4306,7 +4360,11 @@ impl<'a> Checker<'a> {
                 StmtKind::Let { name, e, .. } => {
                     let f = self.fails_of(e, env, true, bound);
                     out.add(f);
-                    self.set_value(env, name, 0);
+                    let namespace = self.namespace_of(e, env);
+                    let mut sym = Sym::new(SymKind::Value, name, region, 0);
+                    sym.namespace = namespace;
+                    let id = self.new_sym(sym);
+                    self.envs[env].vars.insert(name.clone(), id);
                 }
                 StmtKind::Expr(e) => {
                     let f = self.fails_of(e, env, true, bound);

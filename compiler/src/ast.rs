@@ -69,6 +69,7 @@ impl Expr {
 #[derive(serde::Serialize, Debug, Clone)]
 pub enum ExprKind {
     Lit(Lit),
+    DynamicImport(String),
     Id(String),
     View(Box<Markup>),
     Bin { op: String, l: Box<Expr>, r: Box<Expr> },
@@ -365,6 +366,14 @@ pub struct Program {
     pub view: Vec<Markup>,
     /// markup written at the top level (refused, TOP_LEVEL_MARKUP); `None` when the view is the default component's (MO-1c)
     pub legacy_view: Option<bool>,
+    #[serde(skip)]
+    pub(crate) dynamic_imports: indexmap::IndexMap<String, DynamicImportTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DynamicImportTarget {
+    Foreign(Option<String>),
+    ReactiveScript,
 }
 
 // ---------------------------------------------------------------- JSON, as JSON.stringify writes the reference's AST
@@ -431,6 +440,7 @@ impl Expr {
             ExprKind::Index { .. } => "index",
             ExprKind::Call { .. } => "call",
             ExprKind::New { .. } => "new",
+            ExprKind::DynamicImport(_) => "dynamicImport",
             ExprKind::Arr(_) => "arr",
             ExprKind::Rec(_) => "rec",
             ExprKind::Fn { .. } => "fn",
@@ -468,6 +478,7 @@ impl Expr {
             ExprKind::Index { o, i, opt } => obj(vec![("k", k), ("o", b(o)), ("i", b(i)), ("opt", flag(*opt))]),
             ExprKind::Call { f, args, opt, types } => obj(vec![("k", k), ("f", b(f)), ("args", Some(Value::Array(args.iter().map(|a| a.to_json()).collect()))), ("opt", flag(*opt)), ("types", types.as_ref().map(|ty| Value::String(ty.clone())))]),
             ExprKind::New { f, args, types } => obj(vec![("k", k), ("f", b(f)), ("args", Some(Value::Array(args.iter().map(|a| a.to_json()).collect()))), ("types", types.as_ref().map(|ty| Value::String(ty.clone())))]),
+            ExprKind::DynamicImport(from) => obj(vec![("k", k), ("from", Some(Value::String(from.clone())))]),
             ExprKind::Arr(items) => obj(vec![("k", k), ("items", Some(Value::Array(items.iter().map(|a| a.to_json()).collect())))]),
             ExprKind::Rec(fields) => obj(vec![
                 ("k", k),

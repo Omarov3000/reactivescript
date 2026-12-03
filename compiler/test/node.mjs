@@ -293,4 +293,5 @@ await import("./forwarded-action-failure.mjs");
 await import("./guess-binding.mjs");
 await import("./context-guess.mjs");
 await import("./usage-collisions.mjs");
+await import("./action-dynamic-import.mjs");
 process.exit(fail ? 1 : 0);

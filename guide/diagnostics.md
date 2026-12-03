@@ -20,6 +20,30 @@ A parse error names the habit it looks like, when it recognises one; otherwise i
 The text has no `.rx` reading at that point. The message says what the parser expected and quotes what it found.
 `reference.md`'s grammar is the whole syntax.
 
+### DYNAMIC_IMPORT_LITERAL
+
+`import()` takes one string literal. Write the module path directly in the call. When choosing between
+modules, branch inside the action and use a literal in each branch.
+
+```rx before
+export default component App() {
+  action load() {
+    let path = "./writer.js"
+    try { await import(path) } catch {}
+  }
+  <button onClick={load}>Load</button>
+}
+```
+
+```rx after
+export default component App() {
+  action load() {
+    try { await import("./writer.js") } catch {}
+  }
+  <button onClick={load}>Load</button>
+}
+```
+
 ### JS_LOCAL
 
 `const`, `let` and `var` declare locals in a handler or an action body only. A component and a module's top level hold
@@ -498,6 +522,49 @@ export default component App() {
     } catch {}
   }
   <button onClick={() => { place() }}>{status}</button>
+}
+```
+
+### DYNAMIC_IMPORT_SCOPE
+
+`import()` can load a module only in imperative code inside an action. Define an action for the load
+and call it from the handler. Catch a rejected load in the action (R-f-6).
+
+```rx before
+export default component App() {
+  <button onClick={() => import("./writer.js")}>Load</button>
+}
+```
+
+```rx after
+export default component App() {
+  action load() {
+    try { await import("./writer.js") } catch {}
+  }
+  <button onClick={load}>Load</button>
+}
+```
+
+### DYNAMIC_IMPORT_MODULE
+
+`import()` loads a JavaScript or TypeScript module. Import an `.rx` module with a declaration at the
+top of the file. To defer loading a foreign writer until an action runs, put the writer in a JS or TS module.
+
+```rx before
+export default component App() {
+  action load() {
+    try { await import("./writer.rx") } catch {}
+  }
+  <button onClick={load}>Load</button>
+}
+```
+
+```rx after
+export default component App() {
+  action load() {
+    try { await import("./writer.js") } catch {}
+  }
+  <button onClick={load}>Load</button>
 }
 ```
 

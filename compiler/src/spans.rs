@@ -145,7 +145,7 @@ impl Spans<'_> {
         }
         let mut sub = |x: &Expr| self.expr(x, at);
         match &e.k {
-            ExprKind::Lit(_) | ExprKind::Id(_) | ExprKind::Use(_) | ExprKind::StyleMap { .. } => {}
+            ExprKind::Lit(_) | ExprKind::DynamicImport(_) | ExprKind::Id(_) | ExprKind::Use(_) | ExprKind::StyleMap { .. } => {}
             ExprKind::View(view) => self.markup(view, at),
             ExprKind::Bin { l, r, .. } => {
                 sub(l);
@@ -353,7 +353,7 @@ pub fn walk(p: &Program, f: &mut dyn FnMut(Span)) {
         f(e.span);
         let mut sub: Vec<&Expr> = vec![];
         match &e.k {
-            ExprKind::Lit(_) | ExprKind::Id(_) | ExprKind::Use(_) | ExprKind::StyleMap { .. } => {}
+            ExprKind::Lit(_) | ExprKind::DynamicImport(_) | ExprKind::Id(_) | ExprKind::Use(_) | ExprKind::StyleMap { .. } => {}
             ExprKind::View(view) => markup(view, f),
             ExprKind::Bin { l, r, .. } => sub.extend([&**l, &**r]),
             ExprKind::Un { e, .. } | ExprKind::Cast { e, .. } | ExprKind::Peek(e) | ExprKind::Latest(e) | ExprKind::Pending(e) | ExprKind::Spread(e) | ExprKind::Omit { e, .. } | ExprKind::Throw(e) => sub.push(e),

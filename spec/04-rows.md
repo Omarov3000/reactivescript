@@ -220,7 +220,11 @@ tracked. Inspired by solid-yield's typed failure color; the checks are
   evaluation may fail with. It is inferred like `pending` (R-13): it flows
   through equations, lifted calls, and the pure closures an expression
   creates (a closure may be called during the evaluation, by `map` or
-  `filter`), and composes by union.
+  `filter`), and composes by union. For a provision that is a record literal
+  whose fields are all written keys, the static row of a read is the union of
+  all field rows, even though its stable value evaluates the fields
+  independently at run time (RG-7b).
+  Per-field rows in the checker are a possible later refinement.
 - **R-f-3 (Entry).** A failure enters in three places:
   1. `throw e` — an expression in reactive scope (TC39's throw-expression
      shape: `x > 0 ? x : throw BadInput(x)`; the equation's value is the
