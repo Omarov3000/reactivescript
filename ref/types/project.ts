@@ -114,7 +114,8 @@ function declarationFile(decls: JsDecl[]): string {
     if (d.kind === "type") return `export ${d.text ?? `type ${d.name} = any`}`;
     if (d.kind === "error") return `export declare class ${d.name}$ extends Error {}\nexport declare const ${d.name}: (message?: string) => ${d.name}$;\nexport type ${d.name} = ${d.name}$;`;
     const ps = d.params.map((n, i) => `${n}${d.ptypes?.[i] ? `: ${d.ptypes[i]}` : ""}`).join(", ");
-    return `export declare function ${d.name}(${ps}): ${d.ret ?? "any"};`;
+    const generics = d.typeParams?.length ? `<${d.typeParams.join(", ")}>` : "";
+    return `export declare function ${d.name}${generics}(${ps}): ${d.ret ?? "any"};`;
   }).join("\n") + "\n";
 }
 

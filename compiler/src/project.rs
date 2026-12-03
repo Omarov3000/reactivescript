@@ -232,12 +232,13 @@ fn declaration_file(decls: &[JsDecl]) -> String {
         .map(|d| match d {
             JsDecl::Type { text, .. } => format!("export {text}"),
             JsDecl::Error { name, .. } => format!("export declare class {name}$ extends Error {{}}\nexport declare const {name}: (message?: string) => {name}$;\nexport type {name} = {name}$;"),
-            JsDecl::Fn { name, params, ptypes, ret, .. } => {
+            JsDecl::Fn { name, type_params, params, ptypes, ret, .. } => {
+                let generics = if type_params.is_empty() { String::new() } else { format!("<{}>", type_params.join(", ")) };
                 let ps = params.iter().enumerate().map(|(i, n)| match ptypes.get(i).and_then(|t| t.as_ref()) {
                     Some(t) => format!("{n}: {t}"),
                     None => n.clone(),
                 });
-                format!("export declare function {name}({}): {};", ps.collect::<Vec<_>>().join(", "), ret.as_deref().unwrap_or("any"))
+                format!("export declare function {name}{generics}({}): {};", ps.collect::<Vec<_>>().join(", "), ret.as_deref().unwrap_or("any"))
             }
         })
         .collect::<Vec<_>>()
@@ -1050,6 +1051,15 @@ mod tests {
     use super::*;
     use crate::modules::load_modules;
     use std::collections::HashMap;
+
+    #[test]
+    fn foreign_type_parameters_bind_the_projected_signature() {
+        let decls = crate::parse::parse_declarations(
+            "export pure fn storeValue<T>(store: { getState: () => T }, select: (state: T) => T): ref T",
+        ).unwrap();
+        assert_eq!(declaration_file(&decls),
+            "export declare function storeValue<T>(store: { getState: () => T }, select: (state: T) => T): T;\n");
+    }
 
     #[test]
     fn an_entry_default_is_the_apps_main_and_its_component_keeps_its_mappings() {

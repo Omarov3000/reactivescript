@@ -71,7 +71,7 @@ fn deleted_or_duplicated_tokens_cannot_stall_parsing() {
     });
     let paths = &paths[start..];
     let mut checked = 0;
-    for path in paths {
+    for (offset, path) in paths.iter().enumerate() {
         // Keep parser memory and crashes out of the parent. There is one live child,
         // with a fresh two-second deadline for each original or mutated parse.
         let mut child = Command::new(std::env::current_exe().unwrap())
@@ -103,6 +103,7 @@ fn deleted_or_duplicated_tokens_cannot_stall_parsing() {
         let status = child.wait().unwrap();
         reader.join().unwrap();
         assert!(result.is_ok() && status.success(), "{} after {last}: {result:?}, {status}", path.display());
+        eprintln!("finished fixture {} {}", start + offset + 1, path.strip_prefix(root).unwrap().display());
     }
     println!("{} fixtures, {checked} original and single-token variants returned", paths.len());
 }

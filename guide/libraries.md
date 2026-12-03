@@ -28,6 +28,11 @@ Where the file goes:
 
 A standalone `.d.rx` file is checked with the declaration grammar. It has no executable view or TSX projection.
 
+Use `<T>` after a foreign function's name when the same declaration works at more than one type.
+For example, `export pure fn storeValue<T>(store: { getState: () => T }, select: (state: T) => T): ref T`
+lets each call infer or supply its own `T`. The result reads as that `T` in .rx, while the JavaScript function
+returns an accessor.
+
 - **Your own JS module:** `./media.js` with `./media.d.rx` beside it.
 - **A package that ships one:** nothing to do. The compiler resolves the import the way a bundler does (`exports`,
   `module`, `main`) and reads the `.d.rx` beside that file (`dist/index.jsx` → `dist/index.d.rx`).

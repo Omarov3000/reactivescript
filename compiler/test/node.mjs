@@ -296,4 +296,5 @@ await import("./usage-collisions.mjs");
 await import("./action-dynamic-import.mjs");
 await import("./context-field-rows.mjs");
 await import("./forwarded-spread-action.mjs");
+await import("./generic-foreign-declaration.mjs");
 process.exit(fail ? 1 : 0);

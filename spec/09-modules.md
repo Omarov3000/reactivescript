@@ -168,6 +168,10 @@ export component Save(props: { v: unrendered action go catches(nothing) })
   `rejects(…)` defaults to `Error`. In every `.d.rx` — written for a JS
   module or printed for an `.rx` one — `pure fn` is pure, `fn` is io, and
   `action` is an action.
+  A foreign `fn` declaration may bind plain type parameters immediately
+  after its name, as in `fn choose<T>(value: T): T`. TypeScript checks each
+  projected call by substituting its type arguments in that signature. The
+  binders do not change the declared rows or the meaning of `ref` (MO-10).
   `import type { T }` and `import { value, type T }` bind names only for
   type checking. They emit no runtime import for the type names.
 - **MO-8b.** With a declaration file, the file is the row, as a signature is

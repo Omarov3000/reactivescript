@@ -524,7 +524,12 @@ fn shape_of(t: &str) -> Shape {
 pub enum JsDecl {
     /// ret: the type text with `ref` taken out (for TY); MO-10: refs (ref parameters), shape (what the result is),
     /// instantiates (written, or inferred from a ref on either side)
-    Fn { name: String, pure: bool, params: Vec<String>, rejects: Option<Vec<String>>, line: usize, side: Option<Side>, ptypes: Vec<Option<String>>, ret: Option<String>, refs: Vec<bool>, shape: Shape, instantiates: bool },
+    Fn {
+        name: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        type_params: Vec<String>,
+        pure: bool, params: Vec<String>, rejects: Option<Vec<String>>, line: usize, side: Option<Side>, ptypes: Vec<Option<String>>, ret: Option<String>, refs: Vec<bool>, shape: Shape, instantiates: bool,
+    },
     Error { name: String, line: usize },
     Type { name: String, line: usize, text: String },
 }
@@ -599,6 +604,17 @@ pub fn parse_declarations(src: &str) -> R<Vec<JsDecl>> {
         c.ws(true);
         let name = c.ident_or("fn name")?;
         c.ws(true);
+        let mut type_params = vec![];
+        if c.eat("<") {
+            loop {
+                c.ws(true);
+                type_params.push(c.ident_or("type parameter")?);
+                c.ws(true);
+                if !c.eat(",") { break; }
+            }
+            c.expect(">")?;
+            c.ws(true);
+        }
         c.expect("(")?;
         c.ws(true);
         let mut params = vec![];
@@ -668,7 +684,7 @@ pub fn parse_declarations(src: &str) -> R<Vec<JsDecl>> {
         let written = c.keyword("instantiates");
         let instantiates = written || refs.iter().any(|x| *x) || shape.as_ref().is_some_and(|s| s.has_ref()); // MO-10a
         let shape = shape.unwrap_or(Shape::Part(Part::Value));
-        out.push(JsDecl::Fn { name, pure, params, rejects, line, side, ptypes, ret, refs, shape, instantiates });
+        out.push(JsDecl::Fn { name, type_params, pure, params, rejects, line, side, ptypes, ret, refs, shape, instantiates });
     }
 }
 
