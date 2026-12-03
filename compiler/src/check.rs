@@ -937,6 +937,19 @@ struct Provision<'a> {
     key: String,
     e: &'a Expr,
     env: EId,
+    fields: Option<&'a [Field]>,
+}
+impl<'a> Provision<'a> {
+    fn read(&self, field: Option<&str>) -> Option<(&'a Expr, EId)> {
+        if let (Some(name), Some(fields)) = (field, self.fields) {
+            fields.iter().rev().find_map(|field| match field {
+                Field::Kv { key, v } if key == name => Some((v, self.env)),
+                _ => None,
+            })
+        } else {
+            Some((self.e, self.env))
+        }
+    }
 }
 enum Later<'a> {
     Content { ms: &'a [Markup], env: EId, anc: Vec<String> },
@@ -1020,7 +1033,7 @@ pub struct Checker<'a> {
     import_syms: HashSet<SId>,
     later: Vec<Later<'a>>,
     comp_syms: HashMap<RId, SId>,
-    rows_busy: HashSet<String>,
+    context_rows_busy: HashSet<(String, Option<&'a str>)>,
     /// O-3: per component, the props it stores where they outlive it — "d:<depth>" (a source), "p:<key>" (a provision above)
     retains: HashMap<RId, IndexMap<String, IndexSet<String>>>,
     regions: Vec<Region>,
@@ -1106,7 +1119,7 @@ impl<'a> Checker<'a> {
             import_syms: HashSet::new(),
             later: vec![],
             comp_syms: HashMap::new(),
-            rows_busy: HashSet::new(),
+            context_rows_busy: HashSet::new(),
             retains: HashMap::new(),
             regions: vec![],
             syms: vec![],
@@ -1332,7 +1345,7 @@ impl<'a> Checker<'a> {
                     s.ctx = Some(CtxInfo { key: key.clone(), source: *source, dflt: dflt.is_some(), contract });
                     self.bind(env, name, s);
                     if let Some(e) = dflt {
-                        self.provisions.push(Provision { key, e, env });
+                        self.provisions.push(Provision { key, e, env, fields: None });
                     }
                     continue;
                 }
@@ -1830,6 +1843,36 @@ impl<'a> Checker<'a> {
         self.rows_walk(Node::E(e), env, &mut rows);
         rows
     }
+    /// A direct `use`, or the equation whose initializer is that `use`.
+    fn context_read(&self, e: &'a Expr, env: EId) -> Option<CtxInfo> {
+        let (e, env) = match &e.k {
+            ExprKind::Id(name) => {
+                let sym = &self.syms[self.lookup(env, name)?];
+                if sym.kind != SymKind::Eq { return None; }
+                sym.expr?
+            }
+            _ => (e, env),
+        };
+        let ExprKind::Use(name) = &e.k else { return None };
+        self.syms[self.lookup(env, name)?].ctx.clone()
+    }
+    fn context_rows(&mut self, context: CtxInfo, field: Option<&'a str>, rows: &mut IndexSet<String>) {
+        if let Some((pending, _)) = context.contract {
+            rows.extend(pending);
+            return;
+        }
+        let read = (context.key, field);
+        if !self.context_rows_busy.insert(read.clone()) { return; }
+        for i in 0..self.provisions.len() {
+            let provision = &self.provisions[i];
+            if provision.key == read.0 {
+                if let Some((e, env)) = provision.read(field) {
+                    rows.extend(self.rows_of(e, env));
+                }
+            }
+        }
+        self.context_rows_busy.remove(&read);
+    }
     fn rows_walk(&mut self, x: Node<'a>, env: EId, rows: &mut IndexSet<String>) {
         if let Node::E(e) = x {
             match &e.k {
@@ -1843,22 +1886,15 @@ impl<'a> Checker<'a> {
                     rows.insert("lane".into());
                 }
                 ExprKind::Fn { .. } | ExprKind::ServerFn { .. } => return,
-                ExprKind::Use(name) => {
-                    let Some(c) = self.lookup(env, name).and_then(|s| self.syms[s].ctx.clone()) else { return };
-                    if let Some((r, _)) = &c.contract {
-                        rows.extend(r.iter().cloned());
+                ExprKind::Member { o, p, .. } => {
+                    if let Some(c) = self.context_read(o, env) {
+                        self.context_rows(c, Some(p), rows);
                         return;
                     }
-                    let mut i = 0;
-                    while i < self.provisions.len() {
-                        let (pk, pe, penv) = (self.provisions[i].key.clone(), self.provisions[i].e, self.provisions[i].env);
-                        if pk == c.key && !self.rows_busy.contains(&c.key) {
-                            self.rows_busy.insert(c.key.clone());
-                            let r = self.rows_of(pe, penv);
-                            rows.extend(r);
-                            self.rows_busy.remove(&c.key);
-                        }
-                        i += 1;
+                }
+                ExprKind::Use(_) => {
+                    if let Some(c) = self.context_read(e, env) {
+                        self.context_rows(c, None, rows);
                     }
                     return;
                 }
@@ -1974,7 +2010,11 @@ impl<'a> Checker<'a> {
                 let info = self.syms[c].ctx.clone().unwrap();
                 let region = self.reg(env);
                 self.regions[region].provides.insert(info.key.clone());
-                self.provisions.push(Provision { key: info.key.clone(), e, env });
+                let fields = match &e.k {
+                    ExprKind::Rec(fields) if fields.iter().all(|field| matches!(field, Field::Kv { .. })) => Some(fields.as_slice()),
+                    _ => None,
+                };
+                self.provisions.push(Provision { key: info.key.clone(), e, env, fields });
                 if let Some(contract) = info.contract {
                     let line = self.line;
                     self.later.push(Later::Provide { name: name.clone(), e, env, line, contract });
@@ -4051,6 +4091,26 @@ impl<'a> Checker<'a> {
     fn fails_of(&mut self, e: &'a Expr, env: EId, imp: bool, bound: &HashMap<String, IndexSet<String>>) -> Fails {
         self.fails_node(Node::E(e), env, imp, bound)
     }
+    fn context_fails(&mut self, context: CtxInfo, field: Option<&'a str>) -> Fails {
+        let mut out = Fails::default();
+        if let Some((_, fails)) = context.contract {
+            out.cls = fails;
+            return out;
+        }
+        let read = (context.key, field);
+        if !self.context_rows_busy.insert(read.clone()) { return out; }
+        let bound = HashMap::new();
+        for i in 0..self.provisions.len() {
+            let provision = &self.provisions[i];
+            if provision.key == read.0 {
+                if let Some((e, env)) = provision.read(field) {
+                    out.add(self.fails_of(e, env, false, &bound));
+                }
+            }
+        }
+        self.context_rows_busy.remove(&read);
+        out
+    }
     fn fails_node(&mut self, n: Node<'a>, env: EId, imp: bool, bound: &HashMap<String, IndexSet<String>>) -> Fails {
         let mut out = Fails::default();
         let e = match n {
@@ -4101,26 +4161,18 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
+                if !matches!(&o.k, ExprKind::Id(name) if bound.contains_key(name)) {
+                    if let Some(c) = self.context_read(o, env) {
+                        return self.context_fails(c, Some(p));
+                    }
+                }
                 let f = self.fails_of(o, env, imp, bound);
                 out.add(f);
                 out
             }
-            ExprKind::Use(name) => {
-                let Some(c) = self.lookup(env, name).and_then(|s| self.syms[s].ctx.clone()) else { return out };
-                if let Some((_, fails)) = &c.contract {
-                    out.cls.extend(fails.iter().cloned());
-                    return out;
-                }
-                let mut i = 0;
-                while i < self.provisions.len() {
-                    let (pk, pe, penv) = (self.provisions[i].key.clone(), self.provisions[i].e, self.provisions[i].env);
-                    if pk == c.key {
-                        let f = self.fails_of(pe, penv, false, &HashMap::new());
-                        out.add(f);
-                    }
-                    i += 1;
-                }
-                out
+            ExprKind::Use(_) => {
+                let Some(c) = self.context_read(e, env) else { return out };
+                self.context_fails(c, None)
             }
             ExprKind::Await { e: inner, init, .. } => {
                 let f = self.fails_of(inner, env, imp, bound);

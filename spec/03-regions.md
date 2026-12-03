@@ -201,8 +201,7 @@ palette = (use theme).palette           // used: in any region beneath — the n
   reads the nearest provision above; it is an equation, and reads of it
   track. A provision that is a record literal whose fields are all written
   keys is one stable value. Its fields are evaluated and tracked independently
-  when read. The static row of a read remains the union of the fields' rows
-  (R-f-2).
+  when read. R-f-2 specifies the rows of field and whole-value reads.
   A `use` with no provision above on some path of the static
   application tree is `CONTEXT_NOT_FOUND` — unless the context has a
   default, `context density: number = 1`, which is the value where nothing
