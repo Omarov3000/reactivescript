@@ -215,6 +215,7 @@ struct CtxInfo {
 
 struct Sym<'a> {
     kind: SymKind,
+    binding_start: Option<u32>,
     name: String,
     region: RId,
     line: i64,
@@ -262,6 +263,7 @@ impl<'a> Sym<'a> {
     fn new(kind: SymKind, name: &str, region: RId, line: i64) -> Self {
         Sym {
             kind,
+            binding_start: None,
             name: name.to_string(),
             region,
             line,
@@ -946,7 +948,10 @@ pub struct Opts<'a> {
     pub spa: bool,
 }
 
+pub type Guesses = HashMap<u32, bool>;
+
 pub struct Checker<'a> {
+    pub(crate) guessed: Guesses,
     /// AC-1g: local type aliases of a plain value
     scalar_aliases: HashSet<String>,
     /// MO-10d: CN-3e asks what may hold, where a foreign reader counts (R-8 asks what may be absent, where it does not)
@@ -999,6 +1004,7 @@ pub struct CheckResult {
     pub diags: Vec<Diagnostic>,
     pub sig: ModSig,
     pub model: serde_json::Value,
+    guessed: Guesses,
 }
 
 pub fn check_with_signature(p: &Program, opts: Opts) -> CheckResult {
@@ -1007,26 +1013,29 @@ pub fn check_with_signature(p: &Program, opts: Opts) -> CheckResult {
     c.run(p);
     let sig = c.signature(p);
     let model = c.build_model(&file);
-    CheckResult { diags: c.diags, sig, model }
+    CheckResult { diags: c.diags, sig, model, guessed: c.guessed }
 }
 
 pub struct Checked {
     pub diags: Vec<Diagnostic>,
     pub sigs: IndexMap<String, ModSig>,
     pub models: IndexMap<String, serde_json::Value>,
+    pub guessed: IndexMap<String, Guesses>,
 }
 /// CN-4b / MO-3: check every module of a program, dependencies first, each against its imports' signatures only.
 pub fn check_modules(set: &ModuleSet, spa: bool) -> Checked {
     let mut sigs: IndexMap<String, ModSig> = set.signatures.clone();
     let mut diags = set.diags.clone();
     let mut models = IndexMap::new();
+    let mut guessed = IndexMap::new();
     for path in &set.order {
         let r = check_with_signature(&set.programs[path], Opts { sigs: &sigs, file: Some(path.clone()), declarations: &set.declarations, spa });
         diags.extend(r.diags);
         sigs.insert(path.clone(), r.sig);
         models.insert(path.clone(), r.model);
+        guessed.insert(path.clone(), r.guessed);
     }
-    Checked { diags, sigs, models }
+    Checked { diags, sigs, models, guessed }
 }
 
 impl<'a> Checker<'a> {
@@ -1048,6 +1057,7 @@ impl<'a> Checker<'a> {
             apps: vec![],
             actions: vec![],
             scalar_aliases: HashSet::new(),
+            guessed: Guesses::new(),
             provisions: vec![],
             import_syms: HashSet::new(),
             later: vec![],
@@ -1305,6 +1315,7 @@ impl<'a> Checker<'a> {
                 _ => SymKind::Eq,
             };
             let mut sym = Sym::new(kind, name, region, d.line() as i64);
+            sym.binding_start = Some(d.span().start);
             let mut server_expr = None;
             match d {
                 Decl::Server { params, .. } => sym.params = Some(params.iter().map(|n| SigParam { name: n.clone(), r#ref: false, ty: None }).collect()),
@@ -2637,6 +2648,12 @@ impl<'a> Checker<'a> {
                         self.model.write(tsym, op, !target.path.is_empty());
                         if let Some(t) = tsym {
                             let k = self.syms[t].kind;
+                            if op == "optimistic" {
+                                if let Some(start) = self.syms[t].binding_start {
+                                    let path = self.guessed.entry(start).or_default();
+                                    *path |= !target.path.is_empty();
+                                }
+                            }
                             // AC-3: a guess may sit over an equation (Solid's createOptimistic(fn)); it is not a write of the truth
                             let guessable = op == "optimistic" && k == SymKind::Eq && self.syms[t].eq_decl.is_some() && !self.syms[t].param && self.syms[t].imported.is_none();
                             if guessable && self.syms[t].eq_decl == Some(true) {

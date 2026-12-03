@@ -15,8 +15,9 @@ const runtimeDist = join(fork, "runtime", "dist");
 const runtimeFiles = readdirSync(runtimeDist, { recursive: true, withFileTypes: true })
   .filter(entry => entry.isFile())
   .map(entry => relative(fork, join(entry.parentPath, entry.name)));
-const compilerManifest = ["name", "version", "main", "types", "exports"];
-const runtimeManifest = ["name", "version", "type", "sideEffects", "exports", "files", "peerDependencies"];
+const dependencies = ["dependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta"];
+const compilerManifest = ["name", "version", "main", "types", "exports", ...dependencies];
+const runtimeManifest = ["name", "version", "type", "sideEffects", "exports", "files", ...dependencies];
 const artifacts = new Map([...compilerFiles, ...runtimeFiles].sort()
   .map(file => [file, readFileSync(join(fork, file))]));
 for (const [name, keys] of [["compiler", compilerManifest], ["runtime", runtimeManifest]]) {

@@ -19,6 +19,7 @@ try {
   execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "stream-regression.mjs"], { cwd: here, stdio: "inherit" });
   execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "embedded-stream-regression.mjs"], { cwd: here, stdio: "inherit" });
   execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "source-initializer-regression.mjs"], { cwd: here, stdio: "inherit" });
+  execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "context-field-regression.mjs"], { cwd: here, stdio: "inherit" });
   execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "source-first-paint-catch.mjs"], { cwd: here, stdio: "inherit" });
   execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "foreign-source-regression.mjs"], { cwd: here, stdio: "inherit" });
   execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "renderer-callback.mjs"], { cwd: here, stdio: "inherit" });

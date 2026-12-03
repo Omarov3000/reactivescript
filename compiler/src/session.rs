@@ -78,6 +78,7 @@ struct Checked {
     source: u64,
     imports: Vec<u64>,
     diags: Vec<Diagnostic>,
+    guessed: crate::check::Guesses,
 }
 
 struct Emission {
@@ -367,7 +368,7 @@ impl Session {
                 });
                 checker.run(&set.programs[path]);
                 let signature = checker.signature(&set.programs[path]);
-                module.checked = Some(Checked { source: module.revision, imports: inputs, diags: checker.diags });
+                module.checked = Some(Checked { source: module.revision, imports: inputs, diags: checker.diags, guessed: checker.guessed });
                 self.signatures.set(path, signature, self.revision);
             }
             diags.extend_from_slice(&module.checked.as_ref().unwrap().diags);
@@ -390,8 +391,9 @@ impl Session {
         if let Err(error) = self.emit() {
             // app reports whole-program lowering errors before any target compiler error.
             let set = self.set.as_ref().unwrap();
-            return Err(match compile_linked(set, &[], true, self.target) {
-                Err(e) => compile_error(&self.entry, &e.0),
+            let guessed = set.order.iter().map(|path| (path.clone(), self.modules[path].checked.as_ref().unwrap().guessed.clone())).collect();
+            return Err(match compile_linked(set, &guessed, &[], true, self.target) {
+                Err(e) => compile_error(e.0),
                 Ok(_) => error,
             });
         }
@@ -429,7 +431,7 @@ impl Session {
             }
 
             self.stats.emitted += 1;
-            let result = emit_module(set, path, &self.usage, start, self.target, &self.module_name, self.spa)
+            let result = emit_module(set, path, &self.usage, start, self.target, &self.module_name, self.spa, &module.checked.as_ref().unwrap().guessed)
                 .map_err(|error| json!({ "error": error }))?;
             let output = json!({ "code": result.code, "map": result.map, "css": result.css.join("\n") });
             let bindings = bindings();

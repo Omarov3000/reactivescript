@@ -290,4 +290,6 @@ await import("./solid-component-import.mjs");
 await import("./constructors.mjs");
 await import("./error-constructors.mjs");
 await import("./forwarded-action-failure.mjs");
+await import("./guess-binding.mjs");
+await import("./context-guess.mjs");
 process.exit(fail ? 1 : 0);

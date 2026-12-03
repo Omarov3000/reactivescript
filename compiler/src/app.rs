@@ -38,7 +38,7 @@ pub fn app(entry: &str, target: Target, module_name: &str, spa: bool) -> Value {
         if !checked.diags.is_empty() {
             return Err(diagnostics(entry, &checked.diags));
         }
-        let out = compile_linked(&set, &[], true, target).map_err(|e| compile_error(entry, &e.0))?;
+        let out = compile_linked(&set, &checked.guessed, &[], true, target).map_err(|e| compile_error(e.0))?;
         let mut modules = Map::new();
         for (name, module) in &out.files {
             let path = &out.paths[name];
@@ -51,8 +51,8 @@ pub fn app(entry: &str, target: Target, module_name: &str, spa: bool) -> Value {
     .unwrap_or_else(|e| e)
 }
 
-pub(crate) fn compile_error(entry: &str, error: &str) -> Value {
-    json!({ "error": format!("{entry}: not compiled: {error}") })
+pub(crate) fn compile_error(error: String) -> Value {
+    json!({ "error": error })
 }
 
 pub(crate) fn parse_diagnostics(entry: &str, e: &ParseError, read: &dyn Fn(&str) -> Option<String>) -> Value {

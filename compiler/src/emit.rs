@@ -4,7 +4,8 @@
 //! `const`. Names are mangled (`v$x` the value or accessor, `w$x` a source's writer, `p$x` a companion `pre` memo). The
 //! module is a tree (`js.rs`), never text (CP-3).
 
-use crate::ast::{Decl, Expr, ExprKind, Lit, Markup, MarkupKind, PathSeg, Program, Stmt, StmtKind};
+use crate::check::Guesses;
+use crate::ast::{Decl, Expr, ExprKind, Lit, Markup, MarkupKind, PathSeg, Program, Span, Stmt, StmtKind};
 use crate::awaits::{inner_catches, is_handler, non_tail_awaits, view_readers};
 use crate::check::{children, unwrap_server, Node, HOST_GLOBALS, PURE_GLOBALS};
 use crate::js::*;
@@ -17,10 +18,16 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct CompileError(pub String);
+pub struct CompileError(pub String, bool);
 type R<T> = Result<T, CompileError>;
 fn fail<T>(msg: impl Into<String>) -> R<T> {
-    Err(CompileError(msg.into()))
+    Err(CompileError(msg.into(), false))
+}
+
+impl CompileError {
+    fn at(self, file: &str, line: usize, construct: &str) -> Self {
+        if self.1 { self } else { Self(format!("{file}:{line}: not compiled: {construct}: {}", self.0), true) }
+    }
 }
 
 const BUILTINS: &[&str] = &["len", "str", "map", "filter", "sum", "fail", "fetch", "every", "indexOf"];
@@ -101,7 +108,8 @@ fn reactive() -> Ctx {
 // ---------------------------------------------------------------- usage analysis (the oracle's walkers, at compile time)
 #[derive(Default, PartialEq, Eq)]
 pub(crate) struct Usage {
-    optimistic: HashSet<String>,
+    /// Scenario statements injected from outside the program have no lexical binding.
+    harness_guesses: HashSet<String>,
     paths: HashSet<String>,
     prev_of: HashSet<String>,
     /// plain writes (not guesses): a question source that is guessed by path and written plainly lowers to a layer over a writable truth
@@ -109,7 +117,6 @@ pub(crate) struct Usage {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum UsageKind {
-    Optimistic,
     Path,
     Prev,
     Plain,
@@ -120,14 +127,12 @@ impl Usage {
         usage(&[program], &[])
     }
     pub(crate) fn extend(&mut self, other: &Self) {
-        self.optimistic.extend(other.optimistic.iter().cloned());
         self.paths.extend(other.paths.iter().cloned());
         self.prev_of.extend(other.prev_of.iter().cloned());
         self.plain.extend(other.plain.iter().cloned());
     }
     fn has(&self, kind: UsageKind, name: &str) -> bool {
         match kind {
-            UsageKind::Optimistic => &self.optimistic,
             UsageKind::Path => &self.paths,
             UsageKind::Prev => &self.prev_of,
             UsageKind::Plain => &self.plain,
@@ -135,8 +140,7 @@ impl Usage {
     }
 }
 
-/// The monolith looks up usages by bare spelling across the program, even across unrelated modules.
-/// Record the lookups themselves so a changed usage only invalidates the modules that read it.
+/// Record the remaining name-based lookups so a changed usage only invalidates modules that read it.
 #[derive(Default)]
 pub(crate) struct UsageReads(HashMap<(UsageKind, String), bool>);
 
@@ -148,20 +152,20 @@ impl UsageReads {
 
 fn usage(programs: &[&Program], extra: &[Vec<Stmt>]) -> Usage {
     let mut u = Usage::default();
-    fn walk(x: &Value, self_name: Option<&str>, u: &mut Usage) {
+    fn walk(x: &Value, self_name: Option<&str>, u: &mut Usage, harness: bool) {
         match x {
-            Value::Array(xs) => xs.iter().for_each(|y| walk(y, self_name, u)),
+            Value::Array(xs) => xs.iter().for_each(|y| walk(y, self_name, u, harness)),
             Value::Object(o) => {
                 let k = o.get("k").and_then(Value::as_str);
                 let target = o.get("target");
                 let tname = || target.and_then(|t| t["name"].as_str()).unwrap_or_default().to_string();
-                if k == Some("optimistic") {
-                    u.optimistic.insert(tname());
+                if harness && k == Some("optimistic") {
+                    u.harness_guesses.insert(tname());
                 }
                 if k == Some("write") && !target.and_then(|t| t["ctx"].as_bool()).unwrap_or(false) {
                     u.plain.insert(tname());
                 }
-                if matches!(k, Some("write" | "optimistic")) && target.and_then(|t| t["path"].as_array()).is_some_and(|p| !p.is_empty()) {
+                if (k == Some("write") || harness && k == Some("optimistic")) && target.and_then(|t| t["path"].as_array()).is_some_and(|p| !p.is_empty()) {
                     u.paths.insert(tname());
                 }
                 if k == Some("pending") && matches!(o["e"]["k"].as_str(), Some("member" | "index")) {
@@ -178,17 +182,17 @@ fn usage(programs: &[&Program], extra: &[Vec<Stmt>]) -> Usage {
                 }
                 let next = if matches!(k, Some("eq" | "source")) { o["name"].as_str() } else { self_name };
                 for v in o.values() {
-                    walk(v, next, u);
+                    walk(v, next, u, harness);
                 }
             }
             _ => {}
         }
     }
     for p in programs {
-        walk(&p.to_json(), None, &mut u);
+        walk(&p.to_json(), None, &mut u, false);
     }
     for ss in extra {
-        walk(&Value::Array(ss.iter().map(|s| s.to_json()).collect()), None, &mut u);
+        walk(&Value::Array(ss.iter().map(|s| s.to_json()).collect()), None, &mut u, true);
     }
     u
 }
@@ -237,16 +241,17 @@ pub struct Compiled {
 /// 09 MO-1: one ES module per `.rx` module. A dependency's module is a factory over the app (`__rt.module` runs it once per
 /// app, the first time an importer instantiates — inside the mounted root, so its state is owned there); the entry's is
 /// `main`. `extra`: statements the program does not hold that run against it (a scenario's handler rows), for usage only.
-pub fn compile_modules(set: &ModuleSet, extra: &[Vec<Stmt>]) -> R<Compiled> {
-    compile_linked(set, extra, false, Target::Dom)
+pub fn compile_modules(set: &ModuleSet, guessed: &IndexMap<String, Guesses>, extra: &[Vec<Stmt>]) -> R<Compiled> {
+    compile_linked(set, guessed, extra, false, Target::Dom)
 }
 
 /// `compile_modules`, with each module importing its dependencies by their `.rx` paths (relative to the importer) when
 /// `by_source`, as a bundler resolves them, rather than as the sibling `.mjs` files `compile_modules` names.
-pub fn compile_linked(set: &ModuleSet, extra: &[Vec<Stmt>], by_source: bool, target: Target) -> R<Compiled> {
+pub fn compile_linked(set: &ModuleSet, guessed: &IndexMap<String, Guesses>, extra: &[Vec<Stmt>], by_source: bool, target: Target) -> R<Compiled> {
     let programs: Vec<&Program> = set.order.iter().map(|p| &set.programs[p]).collect();
     let usage = usage(&programs, extra);
-    let mut g = Gen::new(&usage, set);
+    let empty = Guesses::new();
+    let mut g = Gen::new(&usage, set, &empty);
     g.by_source = by_source;
     g.target = target;
     let mut files = IndexMap::new();
@@ -254,8 +259,9 @@ pub fn compile_linked(set: &ModuleSet, extra: &[Vec<Stmt>], by_source: bool, tar
     let mut module_css = IndexMap::new();
     for path in &set.order {
         let p = &set.programs[path];
+        g.guessed = &guessed[path];
         let css0 = g.css.len();
-        let body = g.module(path, p)?;
+        let body = g.module(path, p).map_err(|e| e.at(path, 1, "module"))?;
         module_css.insert(g.out(path), g.css[css0..].join("\n"));
         files.insert(g.out(path), body);
         paths.insert(g.out(path), path.clone());
@@ -341,14 +347,14 @@ pub(crate) struct EmittedModule {
 
 pub(crate) fn emit_module(
     set: &ModuleSet, path: &str, usage: &Usage, start: Counters, target: Target, module_name: &str,
-    spa: bool,
+    spa: bool, guessed: &Guesses,
 ) -> Result<EmittedModule, String> {
-    let mut g = Gen::new(usage, set);
+    let mut g = Gen::new(usage, set, guessed);
     g.by_source = true;
     g.target = target;
     g.usage_reads = Some(RefCell::new(UsageReads::default()));
     g.counters = start;
-    let body = g.module(path, &set.programs[path]).map_err(|e| format!("{}: not compiled: {}", set.entry, e.0))?;
+    let body = g.module(path, &set.programs[path]).map_err(|e| e.at(path, 1, "module").0)?;
     let lowered = lower_view(&body, path, target, module_name, Some((path, &set.sources[path])), spa)?;
     Ok(EmittedModule {
         code: lowered.code, map: lowered.map, css: g.css,
@@ -358,6 +364,7 @@ pub(crate) fn emit_module(
 
 struct Gen<'p> {
     u: &'p Usage,
+    guessed: &'p Guesses,
     usage_reads: Option<RefCell<UsageReads>>,
     set: &'p ModuleSet,
     file: String,
@@ -392,9 +399,10 @@ impl<'p> Gen<'p> {
     fn js_import(&self, from: &str) -> bool {
         !from.starts_with('.') || (self.by_source && !from.ends_with("/api"))
     }
-    fn new(u: &'p Usage, set: &'p ModuleSet) -> Self {
+    fn new(u: &'p Usage, set: &'p ModuleSet, guessed: &'p Guesses) -> Self {
         Gen {
             u,
+            guessed,
             usage_reads: None,
             set,
             file: "main.rx".into(),
@@ -419,6 +427,21 @@ impl<'p> Gen<'p> {
             reads.borrow_mut().0.insert((kind, name.to_owned()), has);
         }
         has
+    }
+
+    fn has_guess(&self, d: &Decl, name: &str) -> bool {
+        self.guessed.contains_key(&d.span().start) || self.u.harness_guesses.contains(name)
+    }
+
+    fn has_path(&self, d: &Decl, name: &str) -> bool {
+        self.uses(UsageKind::Path, name) || self.guessed.get(&d.span().start).copied().unwrap_or(false)
+    }
+
+    fn at_span(&self, error: CompileError, span: Span, construct: &str) -> CompileError {
+        if span.is_none() {
+            return error;
+        }
+        error.at(&self.file, span.line(&self.set.sources[&self.file]), construct)
     }
 
     fn module(&mut self, path: &str, p: &'p Program) -> R<Vec<S>> {
@@ -680,7 +703,7 @@ impl<'p> Gen<'p> {
         let filename = format!("{}.{line}.tsrx", self.tsrx_file());
         // `export const __s = <style>…`: the element the reference compiles starts at line 1, column 19
         let r = compile_style(StyleInput { css, location: StyleLocation { filename: &filename, line: 1, column: 19 }, elements: &[], kind: StyleKind::Expression, minify: false })
-            .map_err(|e| CompileError(format!("<style> (line {line}): {}", e.message)))?;
+            .map_err(|e| CompileError(e.message, false).at(&self.file, line, "<style>"))?;
         if !r.css.is_empty() {
             self.css.push(r.css);
         }
@@ -766,7 +789,7 @@ impl<'p> Gen<'p> {
         let filename = format!("{}.tsrx", self.tsrx_file());
         // `export const __view = () => <><style>…`: the element starts at line 1, column 30
         let r = compile_style(StyleInput { css: &css, location: StyleLocation { filename: &filename, line: 1, column: 30 }, elements: &elements, kind: StyleKind::Block, minify: false })
-            .map_err(|e| CompileError(format!("<style> (line {}): {}", line.map(|l| l.to_string()).unwrap_or("?".into()), e.message)))?;
+            .map_err(|e| CompileError(e.message, false).at(&self.file, line.unwrap_or(1), "<style>"))?;
         self.css.push(r.css);
         Ok(Some(r.hash))
     }
@@ -853,7 +876,7 @@ impl<'p> Gen<'p> {
                             }
                         }
                     }
-                    if self.guessed_eq(name, e, *deferred) {
+                    if self.guessed_eq(d, name, e, *deferred) {
                         b.w = Some(format!("w${name}"));
                     }
                     b.prev = self.uses(UsageKind::Prev, name).then(|| format!("p${name}"));
@@ -881,7 +904,8 @@ impl<'p> Gen<'p> {
                     // MO-10: the scenario prelude's Solid primitives
                     rtc("prim", vec![str(name.clone())])
                 } else {
-                    return fail(format!("{name} from \"{from}\" is not in the scenario prelude"));
+                    return Err(CompileError(format!("{name} from \"{from}\" is not in the scenario prelude"), false)
+                        .at(&self.file, d.line(), "import"));
                 };
                 let js = self.lookup(env, alias).unwrap().js;
                 out.push(konst(js.clone(), v));
@@ -965,7 +989,7 @@ impl<'p> Gen<'p> {
                 continue;
             }
             // 12 SF-1d: a wrapped server fn, at module level
-            let f = self.server_wrapped(name, e)?;
+            let f = self.server_wrapped(name, e).map_err(|error| self.at_span(error, e.span, "server wrapper"))?;
             out.push(S::At(d.line(), Box::new(konst(mg(name), rtc("serverRef", vec![str(name.clone()), id(f)])))));
         }
         for d in decls {
@@ -1021,7 +1045,7 @@ impl<'p> Gen<'p> {
         }
         for d in order {
             let n0 = out.len();
-            let mut v = self.value(d, env)?;
+            let mut v = self.value(d, env).map_err(|error| error.at(&self.file, d.line(), d.name().unwrap_or("provision")))?;
             out.append(&mut v);
             at(&mut out, n0, d.line());
         }
@@ -1186,7 +1210,7 @@ impl<'p> Gen<'p> {
                     x = rtc("copySourceRoot", vec![x]);
                 }
                 let mut args = vec![str(name.clone()), rtc("untrack", vec![thunk(x)])];
-                let guessed = self.uses(UsageKind::Optimistic, name);
+                let guessed = self.has_guess(d, name);
                 if guessed || key.is_some() {
                     args.push(E::Bool(guessed));
                 }
@@ -1200,7 +1224,7 @@ impl<'p> Gen<'p> {
             }
             Decl::Source { name, init, key, .. } => {
                 let lv = self.loading_value(init, env)?;
-                let mode = obj(vec![("optimistic", E::Bool(self.uses(UsageKind::Optimistic, name))), ("structured", E::Bool(self.uses(UsageKind::Path, name))), ("record", E::Bool(matches!(init.k, ExprKind::Rec(_)))), ("plain", E::Bool(self.uses(UsageKind::Plain, name)))]);
+                let mode = obj(vec![("optimistic", E::Bool(self.has_guess(d, name))), ("structured", E::Bool(self.has_path(d, name))), ("record", E::Bool(matches!(init.k, ExprKind::Rec(_)))), ("plain", E::Bool(self.uses(UsageKind::Plain, name)))]);
                 let x = self.expr(init, env, &Ctx { tail: true, self_: Some(name.clone()), ..Ctx::default() })?;
                 let mut args = vec![str(name.clone()), arrow(&["__prev"], x), lv, mode];
                 if let Some(k) = key {
@@ -1211,12 +1235,12 @@ impl<'p> Gen<'p> {
                 prev(&mut out);
                 Ok(out)
             }
-            Decl::Eq { name, e, key, deferred, .. } if self.guessed_eq(name, e, *deferred) => {
+            Decl::Eq { name, e, key, deferred, .. } if self.guessed_eq(d, name, e, *deferred) => {
                 // AC-3 over an equation: createOptimistic(fn) / createOptimisticStore(fn, seed) — derived, its setter only guesses
                 let lv = self.loading_value(e, env)?;
                 // ST-4a: a key applies at any depth (Solid's); a record result is the store's root, its keyed lists inside it
                 let record = matches!(e.k, ExprKind::Rec(_));
-                let mode = obj(vec![("optimistic", E::Bool(true)), ("structured", E::Bool(key.is_some() || self.uses(UsageKind::Path, name))), ("derived", E::Bool(true)), ("record", E::Bool(record))]);
+                let mode = obj(vec![("optimistic", E::Bool(true)), ("structured", E::Bool(key.is_some() || self.has_path(d, name))), ("derived", E::Bool(true)), ("record", E::Bool(record))]);
                 let x = self.expr(e, env, &Ctx { tail: true, self_: Some(name.clone()), ..Ctx::default() })?;
                 let mut args = vec![str(name.clone()), arrow(&["__prev"], x), lv, mode];
                 if let Some(k) = key {
@@ -1515,6 +1539,10 @@ impl<'p> Gen<'p> {
 
     // ---- expressions
     fn expr(&mut self, e: &Expr, env: Env, ctx: &Ctx) -> R<E> {
+        self.expr_inner(e, env, ctx).map_err(|error| self.at_span(error, e.span, e.kind()))
+    }
+
+    fn expr_inner(&mut self, e: &Expr, env: Env, ctx: &Ctx) -> R<E> {
         let sub = Ctx { tail: false, ..ctx.clone() };
         Ok(match &e.k {
             ExprKind::Lit(l) => lit(l),
@@ -1846,7 +1874,10 @@ impl<'p> Gen<'p> {
                     } else {
                         match self.lookup(env, &target.name).and_then(|b| b.w) {
                             Some(w) => id(w),
-                            None => return fail(format!("W-1: {} is not a source", target.name)),
+                            None => return Err(self.at_span(
+                                CompileError(format!("W-1: {} is not a source", target.name), false),
+                                s.span, s.kind(),
+                            )),
                         }
                     };
                     out.push(sexpr(if optimistic {
@@ -1927,8 +1958,8 @@ impl<'p> Gen<'p> {
     }
     /// A region's body as a child: its declarations, then its view (a function body, so it is owned where it is called).
     /// An equation a guess sits over (AC-3): not deferred, not a draft, not a wrapped server fn.
-    fn guessed_eq(&self, name: &str, e: &Expr, deferred: bool) -> bool {
-        !deferred && !matches!(&e.k, ExprKind::Draft { .. }) && unwrap_server(e).is_none() && self.uses(UsageKind::Optimistic, name)
+    fn guessed_eq(&self, d: &Decl, name: &str, e: &Expr, deferred: bool) -> bool {
+        !deferred && !matches!(&e.k, ExprKind::Draft { .. }) && unwrap_server(e).is_none() && self.has_guess(d, name)
     }
     fn region_fn(&mut self, decls: &[Decl], view: &[Markup], env: Env, param: Option<String>, narrow: Option<(String, Bind)>, row: Option<(&str, Kind)>) -> R<E> {
         let inner = self.new_env(Some(env));
@@ -1975,6 +2006,10 @@ impl<'p> Gen<'p> {
         Ok((name, AttrValue::Expr(rtc("event", vec![thunk(value)]))))
     }
     fn child(&mut self, m: &Markup, env: Env) -> R<Option<Child>> {
+        self.child_inner(m, env).map_err(|error| error.at(&self.file, m.line.unwrap_or(1), "markup"))
+    }
+
+    fn child_inner(&mut self, m: &Markup, env: Env) -> R<Option<Child>> {
         let re = reactive();
         let line = m.line;
         let el = |name: JsxName, attrs, children, self_closing| Child::Jsx(Jsx::El { name, attrs, children, self_closing, line });
