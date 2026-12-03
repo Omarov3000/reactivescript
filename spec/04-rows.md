@@ -253,7 +253,9 @@ tracked. Inspired by solid-yield's typed failure color; the checks are
     discharges every class. It binds looser than every operator, `?:`
     included. A matching rejection is an answer, so it never becomes an
     errored value: `user = await fetchUser(id) catch (e: NotFound) => null`
-    lands `null`. In imperative scope it follows a statement-level `await`
+    lands `null`. A standing source can combine a first paint (R-7) and a
+    catch, as in `source rows = await read() -> [] catch => []`.
+    In imperative scope it follows a statement-level `await`
     (AC-1); `try`/`catch` (AC-7) takes any other failure there, a snapshot
     read's included (R-f-7).
     A `catch` after anything but an `await` is `CATCH_NOT_ON_AWAIT` (bin S;

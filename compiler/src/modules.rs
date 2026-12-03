@@ -188,7 +188,7 @@ impl Loader<'_> {
         };
         self.state.insert(path.to_string(), State::Busy);
         for d in p.decls.iter_mut() {
-            let Decl::Import { from, line, resolved, declared, declared_errors, declared_pure, declared_side, .. } = d else { continue };
+            let Decl::Import { names, from, line, resolved, declared, declared_errors, declared_pure, declared_side, .. } = d else { continue };
             let bare = !from.starts_with('.') && !from.starts_with('/');
             let pkg = if bare { package_entry(path, from, &*self.read) } else { None };
             let rx_target = if bare {
@@ -207,6 +207,9 @@ impl Loader<'_> {
                     }
                 }
                 if let Some(ds) = self.declarations.get(&dts) {
+                    for binding in names.iter_mut() {
+                        binding.type_only |= ds.iter().any(|d| matches!(d, JsDecl::Type { name, .. } if name == &binding.name));
+                    }
                     *declared = Some(dts.clone());
                     *declared_errors = Some(ds.iter().filter_map(|x| if let JsDecl::Error { name, .. } = x { Some(name.clone()) } else { None }).collect());
                     *declared_pure = Some(ds.iter().filter_map(|x| if let JsDecl::Fn { name, pure: true, .. } = x { Some(name.clone()) } else { None }).collect());

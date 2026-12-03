@@ -528,15 +528,15 @@ impl Proj<'_> {
         let Decl::Import { names, from, line, resolved, declared, .. } = d else { return };
         let sp = d.span();
         for n in names {
-            if builtin(&n.name) {
+            if !n.type_only && builtin(&n.name) {
                 // the prelude's own (`import { log } from "./prelude"`)
                 self.declared.remove(&n.alias);
             }
         }
-        for n in names.iter().filter(|n| builtin(&n.name)) {
+        for n in names.iter().filter(|n| !n.type_only && builtin(&n.name)) {
             self.used.insert(n.name.clone());
         }
-        let rest: Vec<&ImportName> = names.iter().filter(|n| !builtin(&n.name)).collect();
+        let rest: Vec<&ImportName> = names.iter().filter(|n| n.type_only || !builtin(&n.name)).collect();
         if rest.is_empty() {
             return;
         }
@@ -550,19 +550,19 @@ impl Proj<'_> {
         }
         let mut at = sp.start as usize;
         let def = rest.iter().find(|n| n.name == "default").map(|n| self.name(&n.alias, sp, &mut at));
+        let only_types = rest.iter().all(|n| n.type_only);
         let parts: Vec<Code> = rest
             .iter()
             .filter(|n| n.name != "default")
             .map(|n| {
-                if n.name == n.alias {
-                    self.name(&n.name, sp, &mut at)
-                } else {
-                    let a = self.name(&n.name, sp, &mut at);
-                    a.t(" as ").c(self.name(&n.alias, sp, &mut at))
+                let mut part = Code::of(if n.type_only && !only_types { "type " } else { "" }).c(self.name(&n.name, sp, &mut at));
+                if n.name != n.alias {
+                    part = part.t(" as ").c(self.name(&n.alias, sp, &mut at));
                 }
+                part
             })
             .collect();
-        let mut c = Code::of(ind).t("import ");
+        let mut c = Code::of(ind).t(if only_types { "import type " } else { "import " });
         let has_parts = !parts.is_empty();
         if let Some(def) = def {
             c = c.c(def).t(if has_parts { ", " } else { "" });
@@ -733,6 +733,11 @@ impl Proj<'_> {
                 let at = src_at(&t);
                 Code::new().at(&t, at)
             }
+            ExprKind::View(view) => {
+                let parent = std::mem::replace(&mut self.w, W::new());
+                self.child(view, "");
+                std::mem::replace(&mut self.w, parent).buf
+            }
             ExprKind::Id(n) => {
                 if builtin(n) && !self.declared.contains(n) {
                     self.used.insert(n.clone());
@@ -790,6 +795,10 @@ impl Proj<'_> {
             }
             ExprKind::Index { o, i, opt } => go!(o).t(if *opt { "?.[" } else { "[" }).c(go!(i)).t("]"),
             ExprKind::StyleMap { css, .. } => Code::of(&class_map(css)),
+            ExprKind::New { f, args, types } => {
+                let args = args.iter().map(|a| go!(a)).collect();
+                Code::of("new ").c(go!(f)).t(types.as_deref().unwrap_or("")).t("(").c(Code::join(args, ", ")).t(")")
+            }
             ExprKind::Call { f, args, opt, types } => {
                 let a = args.iter().map(|a| go!(a)).collect();
                 go!(f).t(if *opt { "?." } else { "" }).t(types.as_deref().unwrap_or("")).t("(").c(Code::join(a, ", ")).t(")")
@@ -814,14 +823,15 @@ impl Proj<'_> {
                 let ks: String = keys.iter().map(|k| format!(", {}", js_str(k))).collect();
                 Code::of("__.omit(").c(go!(x)).t(&ks).t(")")
             }
-            ExprKind::Fn { params, body, stmts } => {
+            ExprKind::Fn { params, ptypes, ret, body, stmts } => {
                 let mut from = sp.start as usize;
-                let ps = Code::join(params.iter().map(|p| self.name(p, sp, &mut from)).collect(), ", ");
+                let ps = self.params(params, ptypes, sp, &mut from);
+                let ret = self.ann(ret, sp, &mut from);
                 let Some(ss) = stmts else {
-                    return Code::of("((").c(ps).t(") => ").c(self.expr(body, imp, me)).t(")");
+                    return Code::of("((").c(ps).t(")").c(ret).t(" => ").c(self.expr(body, imp, me)).t(")");
                 };
                 let inner = self.nested(|me| me.stmts(ss, "  "));
-                Code::of(if has_await(ss) { "(async (" } else { "((" }).c(ps).t(") => {\n").c(inner).t("\n})")
+                Code::of(if has_await(ss) { "(async (" } else { "((" }).c(ps).t(")").c(ret).t(" => {\n").c(inner).t("\n})")
             }
             ExprKind::ServerFn { params, ptypes, ret, body } => {
                 let mut from = sp.start as usize;

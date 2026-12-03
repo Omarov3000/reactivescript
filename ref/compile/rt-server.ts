@@ -1,6 +1,8 @@
+import { assignDraft, isStructuredStoreValue, preserveStoreValue } from "./store-write.ts";
+import { aria } from "./dom-attributes.ts";
 import { event } from "./event-handlers.ts";
 import { pureMath } from "./js-globals.ts";
-import { componentValue, ComponentValue, missingContext } from "./component-values.ts";
+import { componentValue, ComponentValue, foreignProps, foreignValue, missingContext } from "./component-values.ts";
 // The server runtime (10-server): the same `__rt` API the compiled modules call (ref/compile/rt.ts), over solid-js 2.0's
 // server build. What runs on the server is what the mount needs — equations, source initializers, awaits, the view —
 // and nothing an instant after it would (SV-2): effects, actions and handlers do not run. The view renders to HTML
@@ -138,7 +140,7 @@ export function createApp(opts: { api?: Record<string, (...a: any[]) => unknown>
     // ---- declarations: the same primitives, from the server build. Writes do not happen on the server (SV-2). ----
     source(name: string, init: unknown, guessed = false, _key?: string): [Acc, Writer] {   // guessed: the client's optimistic layer over the writable (AC-3), so the owner trees (and hydration keys) match
       void name;
-      if (typeof init === "object" && init !== null) { const [store] = createStore(init as any); const [get] = createSignal<unknown>(store); if (guessed) { const [view] = (createOptimisticStore as any)(() => get(), Array.isArray(init) ? [] : {}); return ro(() => view); } return ro(get as Acc); }
+      if (isStructuredStoreValue(init)) { const [store] = createStore(preserveStoreValue(init)); const [get] = createSignal<unknown>(store); if (guessed) { const [view] = (createOptimisticStore as any)(() => get(), Array.isArray(init) ? [] : {}); return ro(() => view); } return ro(get as Acc); }
       const [get] = createSignal(init); if (guessed) { const [view] = createOptimistic(() => (get as Acc)()); return ro(view as Acc); } return ro(get as Acc);
     },
     question(name: string, compute: (prev: unknown) => unknown, o: { loadingValue?: unknown } | undefined, mode: { optimistic: boolean; structured: boolean; derived?: boolean; record?: boolean; plain?: boolean }, key?: string): [Acc, Writer] {
@@ -149,14 +151,14 @@ export function createApp(opts: { api?: Record<string, (...a: any[]) => unknown>
       if (mode.optimistic && mode.derived) { const [get] = createOptimistic(fn as any, o as any); return ro(get as Acc); }   // AC-3 over an equation: the client's createOptimistic(fn), so the owner trees (and hydration keys) match
       if (mode.optimistic) { const [truth] = createSignal(fn as any, o as any); const [get] = createOptimistic(() => (truth as Acc)()); return ro(get as Acc); }
       if (mode.structured) {
-        const [store] = (createStore as any)(async (draft: Record<string, unknown>) => { const r = fn(draft); const v = r instanceof Flight ? await r.first : await r; if (v && typeof v === "object") { for (const k of Object.keys(draft)) if (!(k in (v as object))) delete draft[k]; Object.assign(draft, v); } }, {});
+        const [store] = (createStore as any)(async (draft: Record<string, unknown>) => { const r = fn(draft); const v = r instanceof Flight ? await r.first : await r; if (isStructuredStoreValue(v)) assignDraft(draft, preserveStoreValue(v)); }, {});
         return ro(() => store);
       }
       const [get] = createSignal(fn as any, o as any); return ro(get as Acc);
     },
     memo: (name: string | null, fn: (prev: unknown) => unknown, o?: { loadingValue?: unknown }): Acc => createMemo(named(name, fn) as any, o as any) as Acc,
     deferred: (name: string, fn: (prev: unknown) => unknown, o?: { loadingValue?: unknown }): Acc => createDeferred(named(name, fn) as any, o as any) as Acc,
-    keyed: (name: string, key: string, fn: () => unknown, record = false): Acc => { const src = createMemo(named(name, () => fn()) as any); const p = createProjection(() => (src as Acc)() as any, (record ? {} : []) as any, { key } as any); return () => p; },
+    keyed: (name: string, key: string, fn: () => unknown, record = false): Acc => { const src = createMemo(named(name, () => fn()) as any); const p = createProjection(() => preserveStoreValue((src as Acc)()) as any, (record ? {} : []) as any, { key } as any); return () => p; },
     draft: (seed: unknown, body: (d: any) => void): Acc => { const p = createProjection(body as any, seed as any); return () => p; },
     pre: (get: Acc): Acc => { const m = createMemo((st: any) => ({ cur: get(), prev: st ? st.cur : undefined })); return () => (m() as { prev: unknown }).prev; },
     firstPaint: (f: () => unknown) => ({ loadingValue: untrack(f) }),
@@ -215,7 +217,7 @@ export function createApp(opts: { api?: Record<string, (...a: any[]) => unknown>
     preOr: (v: unknown, init: () => unknown) => v === undefined ? init() : v,
 
     module(key: unknown, factory: (rt: unknown) => Record<string, unknown>) { let m = modules.get(key); if (!m) { m = factory(app); modules.set(key, m); } return m; },
-    componentValue, ComponentValue,
+    componentValue, ComponentValue, foreignProps, foreignValue,
     // ---- context (RG-7): the server build's owner context, keyed by the declaration ----
     owner: () => getOwner(),
     context(name: string, dflt: (() => unknown) | null): Ctx { return { name, id: Symbol(name), dflt, owner: getOwner(), dv: dflt ? { get: createMemo(dflt as any) as Acc } : null }; },
@@ -238,6 +240,7 @@ export function createApp(opts: { api?: Record<string, (...a: any[]) => unknown>
     fmt,
     pureMath,
     event,
+    aria,
 
     // ---- views: compiled JSX (compile/jsx.ts, generate "ssr", hydratable) does the rest ----
     show: (v: unknown) => isView(v) ? v : escape(fmt(v)),
@@ -260,14 +263,9 @@ export type ServerApp = ReturnType<typeof createApp>;
  *  still there keeps its object and takes the new leaves, so an equal answer changes nothing (#51, #64). Any other
  *  answer is assigned to the draft. */
 function landDraft(draft: any, v: unknown, key: string | undefined): unknown {
-  if (key && v && typeof v === "object") return v;
-  assignDraft(draft, v);
+  if (!isStructuredStoreValue(v)) return;
+  const value = preserveStoreValue(v);
+  if (key) return value;
+  assignDraft(draft, value);
   return undefined;
-}
-/** A store draft becomes `v`: keys `v` lacks are removed, the rest assigned (an array's length follows). */
-function assignDraft(draft: any, v: unknown) {
-  if (!v || typeof v !== "object") return;
-  if (Array.isArray(draft) && Array.isArray(v)) { draft.length = v.length; v.forEach((x, i) => { draft[i] = x; }); return; }
-  for (const k of Object.keys(draft)) if (!(k in (v as object))) delete draft[k];
-  Object.assign(draft, v);
 }

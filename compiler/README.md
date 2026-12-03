@@ -21,6 +21,13 @@ CP-1d). Both give the same answers as the reference.
 | `spans.rs` | | what the AST's spans promise (spec/11 CP-8b), and a diagnostic's range (CP-8d) |
 | `project.rs`, `prelude.ts` | `ref/types/project.ts` | the TSX projection TypeScript checks (spec/13 TY-1), with mappings onto `.rx` (CP-8c) |
 
+For a local Easy repack, build both artifacts and run
+`node compiler/scripts/pack-easy.mjs <worktree>/.work/rx-packages` inside the
+pack-and-install lock. The staged compiler and runtime expose the same
+content-derived `buildStamp` from their package entries. Their manifests also
+carry it as `reactiveScriptBuild`. Compare the loaded exports to detect a stale
+runtime bundle even when its installed manifest is current.
+
 The Solid pin (`solidjs-compiler` in `Cargo.toml`) must be the commit in
 `ref/SOLID_NEXT`.
 

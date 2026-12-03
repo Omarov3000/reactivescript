@@ -548,6 +548,50 @@ function parsePostfix(c: Cursor): Expr {
     } else return e;
   }
 }
+function escapeHex(c: Cursor, width?: number): number {
+  const match = /^[0-9a-f]+/i.exec(c.src.slice(c.i))?.[0].slice(0, width);
+  if (!match || (width !== undefined && match.length !== width)) return c.fail("invalid hexadecimal escape");
+  c.i += match.length;
+  const value = Number.parseInt(match, 16);
+  if (value > 0x10ffff) return c.fail("Unicode escape is out of range");
+  return value;
+}
+
+function stringEscape(c: Cursor): string {
+  if (c.eof()) return c.fail("character after string escape");
+  const ch = c.peek();
+  c.i++;
+  switch (ch) {
+    case "n": return "\n";
+    case "r": return "\r";
+    case "t": return "\t";
+    case "b": return "\b";
+    case "f": return "\f";
+    case "v": return "\v";
+    case "\r": c.eat("\n"); return "";
+    case "\n":
+    case "\u2028":
+    case "\u2029": return "";
+    case "x": return String.fromCharCode(escapeHex(c, 2));
+    case "u": {
+      const braced = c.eat("{");
+      let value = escapeHex(c, braced ? undefined : 4);
+      if (braced) c.expect("}");
+      else if (value >= 0xd800 && value <= 0xdbff && c.eat("\\u")) {
+        const low = escapeHex(c, 4);
+        if (low < 0xdc00 || low > 0xdfff) return c.fail("expected a low surrogate in Unicode escape");
+        value = 0x10000 + ((value - 0xd800) << 10) + (low - 0xdc00);
+      }
+      if (value >= 0xd800 && value <= 0xdfff) return c.fail("Unicode escape must denote a Unicode scalar or paired surrogates");
+      return String.fromCodePoint(value);
+    }
+    default:
+      if (ch === "0" && !/^[0-9]$/.test(c.peek())) return "\0";
+      if (/^[0-9]$/.test(ch)) return c.fail("numeric escape must be hexadecimal or Unicode");
+      return ch;
+  }
+}
+
 function parsePrimary(c: Cursor): Expr {
   c.ws();
   if (/^<style\b/.test(c.src.slice(c.i))) {                           // 07 CSS-5: a stylesheet as a value — its class map
@@ -567,14 +611,17 @@ function parsePrimary(c: Cursor): Expr {
     c.i++; const parts: (string | Expr)[] = []; let s = "";
     while (!c.eof() && c.peek() !== "`") {
       if (c.startsWith("${")) { c.i += 2; if (s) parts.push(s); s = ""; c.ws(); parts.push(parseExpr(c)); c.ws(); c.expect("}"); continue; }
-      if (c.peek() === "\\") c.i++;
-      s += c.peek(); c.i++;
+      if (c.eat("\\")) s += stringEscape(c);
+      else { s += c.peek(); c.i++; }
     }
     c.expect("`"); if (s || !parts.length) parts.push(s); return { k: "tpl", parts };
   }
   if (ch === '"' || ch === "'") {
     c.i++; let s = "";
-    while (!c.eof() && c.peek() !== ch) { if (c.peek() === "\\") { c.i++; } s += c.peek(); c.i++; }
+    while (!c.eof() && c.peek() !== ch) {
+      if (c.eat("\\")) s += stringEscape(c);
+      else { s += c.peek(); c.i++; }
+    }
     c.expect(ch); return { k: "lit", v: s };
   }
   const num = /^\d[\d_]*(\.\d+)?/.exec(c.src.slice(c.i));

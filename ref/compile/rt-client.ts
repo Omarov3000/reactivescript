@@ -1,7 +1,8 @@
+import { aria } from "./dom-attributes.ts";
 import { event } from "./event-handlers.ts";
 import { pureMath } from "./js-globals.ts";
-import { assignDraft, pathWrite } from "./store-write.ts";
-import { componentValue, ComponentValue, missingContext } from "./component-values.ts";
+import { assignDraft, isStructuredStoreValue, pathWrite, preserveStoreValue } from "./store-write.ts";
+import { componentValue, ComponentValue, foreignProps, foreignValue, missingContext } from "./component-values.ts";
 import { readSnapshot } from "./store-snapshot.ts";
 // The client runtime (10-server SV-3): the `__rt` API of ref/compile/rt.ts over solid-js's DOM build, so a compiled
 // program can mount on a page — or hydrate one the server runtime (rt-server.ts) streamed. Views are JSX that Solid's
@@ -182,10 +183,20 @@ export function createClientApp(opts: ClientOptions, host: ClientHost) {
     /** With a guess written to it (AC-3), the writable is the truth and an optimistic layer derives from it: plain writes
      *  go to the truth, guesses to the layer, and each guess ends when its action's hold commits, showing the truth then. */
     source(name: string, init: unknown, guessed = false, key?: string): [Acc, Writer] {
-      if (typeof init === "object" && init !== null) {
-        const [store, setStore] = createStore(init as any, namedOptions(name)); const [get, set] = createSignal<unknown>(store, namedOptions(name));
+      if (isStructuredStoreValue(init)) {
+        const [store, setStore] = createStore(preserveStoreValue(init), namedOptions(name)); const [get, set] = createSignal<unknown>(store, namedOptions(name));
         const w: Writer = {
-          set: v => { if (typeof v === "function") { setStore(v as any); set(store); } else if (typeof v === "object" && v !== null) { setStore(() => v as any); set(store); } else set(v); },
+          set: v => {
+            if (typeof v === "function") {
+              setStore(draft => preserveStoreValue(v(draft)));
+              set(store);
+            } else if (isStructuredStoreValue(v)) {
+              setStore(() => preserveStoreValue(v));
+              set(store);
+            } else {
+              set(v);
+            }
+          },
           path: pathWrite(setStore, key),
           guess: () => { throw new Error("a guess on a := source that the compiler did not mark as guessed"); },
         };
@@ -214,7 +225,7 @@ export function createClientApp(opts: ClientOptions, host: ClientHost) {
         const tacc = () => truth; storeAccs.add(tacc);
         const [view, setView] = (createOptimisticStore as any)(() => truth, seed(), namedOptions(name, key ? { key } : undefined));
         const get = () => view; storeAccs.add(get); truthOf.set(get, tacc);   // AC-4: `refresh x` re-asks the truth
-        return [get, { set: v => setTruth((d: any) => typeof v === "function" ? (v as (x: unknown) => unknown)(d) : v), path: pathWrite(setTruth, key), guess: guessInto(setView) }];
+        return [get, { set: v => setTruth((d: any) => preserveStoreValue(typeof v === "function" ? v(d) : v)), path: pathWrite(setTruth, key), guess: guessInto(setView) }];
       }
       if (mode.optimistic && mode.structured) {                        // AC-3 path targets: createOptimisticStore(fn, seed) — the derive writes its draft; the setter guesses per key
         const [store, setStore] = (createOptimisticStore as any)(derive, seed(), namedOptions(name, key ? { key } : undefined));
@@ -234,7 +245,7 @@ export function createClientApp(opts: ClientOptions, host: ClientHost) {
         return [get, { set: setTruth as any, path: () => { throw new Error("optimistic path writes are not lowered yet"); }, guess: setGuess as any }];
       }
       if (mode.structured) {
-        const [store, setStore] = (createStore as any)(async (draft: Record<string, unknown>) => { const r = fn(draft); const v = r instanceof Flight ? await r.first : await r; if (v && typeof v === "object") { for (const k of Object.keys(draft)) if (!(k in (v as object))) delete draft[k]; Object.assign(draft, v); } }, {});
+        const [store, setStore] = (createStore as any)(async (draft: Record<string, unknown>) => { const r = fn(draft); const v = r instanceof Flight ? await r.first : await r; if (isStructuredStoreValue(v)) assignDraft(draft, preserveStoreValue(v)); }, {});
         const get = () => store; storeAccs.add(get);
         return [get, { set: () => { throw new Error("a root write to a derived store is not lowered yet"); }, path: pathWrite(setStore, key), guess: () => { throw new Error("optimistic over a structured question source is not lowered yet"); } }];
       }
@@ -244,7 +255,7 @@ export function createClientApp(opts: ClientOptions, host: ClientHost) {
     memo: (name: string | null, fn: (prev: unknown) => unknown, opts?: { loadingValue?: unknown }): Acc => createMemo(named(name, fn) as any, namedOptions(name, opts) as any) as Acc,
     deferred: (name: string, fn: (prev: unknown) => unknown, opts?: { loadingValue?: unknown }): Acc => createDeferred(named(name, fn) as any, namedOptions(name, opts) as any) as Acc,
     /** `x key k = e` (ST-4): a keyed projection. */
-    keyed: (name: string, key: string, fn: () => unknown, record = false): Acc => { const src = createMemo(named(name, () => fn()) as any, namedOptions(name)); const p = createProjection(() => (src as Acc)() as any, (record ? {} : []) as any, namedOptions(name, { key }) as any); const acc = () => p; truthOf.set(acc, src as Acc); return acc; },   // AC-4: `refresh rows` re-asks the memo under the projection   // the answer is a memo (sync, or the tail await's); the projection reconciles it by key
+    keyed: (name: string, key: string, fn: () => unknown, record = false): Acc => { const src = createMemo(named(name, () => fn()) as any, namedOptions(name)); const p = createProjection(() => preserveStoreValue((src as Acc)()) as any, (record ? {} : []) as any, namedOptions(name, { key }) as any); const acc = () => p; truthOf.set(acc, src as Acc); return acc; },   // AC-4: `refresh rows` re-asks the memo under the projection   // the answer is a memo (sync, or the tail await's); the projection reconciles it by key
     /** `x = draft(pre x -> seed) { … }` (ST-3). */
     draft: (seed: unknown, body: (d: any) => void): Acc => { const p = createProjection(body as any, seed as any); return () => p; },
     /** `pre y` of another node (C-2): a companion memo carrying (current, previous), owned where `y` is declared. */
@@ -312,7 +323,7 @@ export function createClientApp(opts: ClientOptions, host: ClientHost) {
 
     // ---- modules (09 MO-1): a dependency's factory runs once per app; its exports are shared by every importer ----
     module(key: unknown, factory: (rt: unknown) => Record<string, unknown>) { let m = modules.get(key); if (!m) { m = factory(app); modules.set(key, m); } return m; },
-    componentValue, ComponentValue,
+    componentValue, ComponentValue, foreignProps, foreignValue,
     // ---- context (RG-7) ----
     owner: () => getOwner(),
     /** `context x: T = d` (RG-7): the declaration is the identity; `d`, if any, is evaluated once, owned where it is declared. */
@@ -341,6 +352,7 @@ export function createClientApp(opts: ClientOptions, host: ClientHost) {
     fmt,
     pureMath,
     event,
+    aria,
 
     // ---- views: compiled JSX (compile/jsx.ts, generate "dom") does the rest ----
     show: (v: unknown) => isView(v) ? v : fmt(v),
@@ -365,13 +377,23 @@ export type App = ReturnType<typeof createClientApp>;
 
 /** A guess through an optimistic store's setter: per key, or whole — a whole guess is the setter's return, which Solid
  *  diffs shallowly against the view as guesses. */
-const guessInto = (setStore: (f: (d: any) => unknown) => void) => (v: unknown, keys: (string | number)[] = []) => setStore((d: any) => { if (keys.length === 0) return typeof v === "function" ? (v as (x: unknown) => unknown)(d) : v; let o = d; for (const k of keys.slice(0, -1)) o = o[k]; const last = keys[keys.length - 1]; o[last] = typeof v === "function" ? (v as (x: unknown) => unknown)(o[last]) : v; });
+const guessInto = (setStore: (f: (d: any) => unknown) => void) =>
+  (value: unknown, keys: (string | number)[] = []) => setStore((draft: any) => {
+    const next = (previous: unknown) => preserveStoreValue(typeof value === "function" ? value(previous) : value);
+    if (keys.length === 0) return next(draft);
+    let parent = draft;
+    for (const key of keys.slice(0, -1)) parent = parent[key];
+    const slot = keys[keys.length - 1];
+    parent[slot] = next(parent[slot]);
+  });
 
 /** A keyed answer is returned from the derive, and Solid reconciles it by key at any depth (ST-4a): a row whose key is
  *  still there keeps its object and takes the new leaves, so an equal answer changes nothing (#51, #64). Any other
  *  answer is assigned to the draft. */
 function landDraft(draft: any, v: unknown, key: string | undefined): unknown {
-  if (key && v && typeof v === "object") return v;
-  assignDraft(draft, v);
+  if (!isStructuredStoreValue(v)) return;
+  const value = preserveStoreValue(v);
+  if (key) return value;
+  assignDraft(draft, value);
   return undefined;
 }

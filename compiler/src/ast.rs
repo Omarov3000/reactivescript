@@ -70,6 +70,7 @@ impl Expr {
 pub enum ExprKind {
     Lit(Lit),
     Id(String),
+    View(Box<Markup>),
     Bin { op: String, l: Box<Expr>, r: Box<Expr> },
     Un { op: String, e: Box<Expr> },
     Cast { e: Box<Expr>, ty: String },
@@ -84,10 +85,11 @@ pub enum ExprKind {
     Member { o: Box<Expr>, p: String, opt: bool },
     Index { o: Box<Expr>, i: Box<Expr>, opt: bool },
     Call { f: Box<Expr>, args: Vec<Expr>, opt: bool, types: Option<String> },
+    New { f: Box<Expr>, args: Vec<Expr>, types: Option<String> },
     Arr(Vec<Expr>),
     Rec(Vec<Field>),
     /// `stmts`: a statement-bodied arrow (imperative scope, 07 §5)
-    Fn { params: Vec<String>, body: Box<Expr>, stmts: Option<Vec<Stmt>> },
+    Fn { params: Vec<String>, ptypes: Vec<Option<String>>, ret: Option<String>, body: Box<Expr>, stmts: Option<Vec<Stmt>> },
     /// ST-3
     Draft { seed: Box<Expr>, body: Vec<Stmt> },
     /// RG-7b
@@ -193,7 +195,11 @@ impl Side {
 pub struct ImportName {
     pub name: String,
     pub alias: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub type_only: bool,
 }
+
+fn is_false(value: &bool) -> bool { !*value }
 
 #[derive(serde::Serialize, Debug, Clone)]
 pub enum Decl {
@@ -410,6 +416,7 @@ impl Expr {
         match &self.k {
             ExprKind::Lit(_) => "lit",
             ExprKind::Id(_) => "id",
+            ExprKind::View(_) => "view",
             ExprKind::Bin { .. } => "bin",
             ExprKind::Un { .. } => "un",
             ExprKind::Cast { .. } => "cast",
@@ -423,6 +430,7 @@ impl Expr {
             ExprKind::Member { .. } => "member",
             ExprKind::Index { .. } => "index",
             ExprKind::Call { .. } => "call",
+            ExprKind::New { .. } => "new",
             ExprKind::Arr(_) => "arr",
             ExprKind::Rec(_) => "rec",
             ExprKind::Fn { .. } => "fn",
@@ -443,6 +451,7 @@ impl Expr {
         match &self.k {
             ExprKind::Lit(l) => obj(vec![("k", k), ("v", lit_json(l))]),
             ExprKind::Id(n) => obj(vec![("k", k), ("name", s(n))]),
+            ExprKind::View(view) => obj(vec![("k", k), ("view", Some(view.to_json()))]),
             ExprKind::Bin { op, l, r } => obj(vec![("k", k), ("op", s(op)), ("l", b(l)), ("r", b(r))]),
             ExprKind::Un { op, e } => obj(vec![("k", k), ("op", s(op)), ("e", b(e))]),
             ExprKind::Cast { e, ty } => obj(vec![("k", k), ("e", b(e)), ("ty", s(ty))]),
@@ -458,6 +467,7 @@ impl Expr {
             ExprKind::Member { o, p, opt } => obj(vec![("k", k), ("o", b(o)), ("p", s(p)), ("opt", flag(*opt))]),
             ExprKind::Index { o, i, opt } => obj(vec![("k", k), ("o", b(o)), ("i", b(i)), ("opt", flag(*opt))]),
             ExprKind::Call { f, args, opt, types } => obj(vec![("k", k), ("f", b(f)), ("args", Some(Value::Array(args.iter().map(|a| a.to_json()).collect()))), ("opt", flag(*opt)), ("types", types.as_ref().map(|ty| Value::String(ty.clone())))]),
+            ExprKind::New { f, args, types } => obj(vec![("k", k), ("f", b(f)), ("args", Some(Value::Array(args.iter().map(|a| a.to_json()).collect()))), ("types", types.as_ref().map(|ty| Value::String(ty.clone())))]),
             ExprKind::Arr(items) => obj(vec![("k", k), ("items", Some(Value::Array(items.iter().map(|a| a.to_json()).collect())))]),
             ExprKind::Rec(fields) => obj(vec![
                 ("k", k),
@@ -475,7 +485,7 @@ impl Expr {
                     )),
                 ),
             ]),
-            ExprKind::Fn { params, body, stmts } => obj(vec![("k", k), ("params", Some(strs(params))), ("body", b(body)), ("stmts", stmts.as_ref().map(|ss| stmts_json(ss)))]),
+            ExprKind::Fn { params, ptypes, ret, body, stmts } => obj(vec![("k", k), ("params", Some(strs(params))), ("ptypes", (!ptypes.is_empty()).then(|| ostrs(ptypes))), ("ret", os(ret)), ("body", b(body)), ("stmts", stmts.as_ref().map(|ss| stmts_json(ss)))]),
             ExprKind::Draft { seed, body } => obj(vec![("k", k), ("seed", b(seed)), ("body", Some(stmts_json(body)))]),
             ExprKind::Use(n) => obj(vec![("k", k), ("name", s(n))]),
             ExprKind::Catch { e, name, classes, alt } => obj(vec![("k", k), ("e", b(e)), ("name", os(name)), ("classes", classes.as_ref().map(|c| strs(c))), ("alt", b(alt))]),
@@ -549,7 +559,7 @@ impl Decl {
             ]),
             Decl::Import { names, from, pure, side, line, fails, resolved, declared, declared_errors, declared_pure, declared_side, .. } => obj(vec![
                 ("k", s("import")),
-                ("names", Some(Value::Array(names.iter().map(|n| obj(vec![("name", s(&n.name)), ("alias", s(&n.alias))])).collect()))),
+                ("names", Some(Value::Array(names.iter().map(|n| obj(vec![("name", s(&n.name)), ("alias", s(&n.alias)), ("typeOnly", flag(n.type_only))])).collect()))),
                 ("from", s(from)),
                 ("pure", Some(Value::Bool(*pure))),
                 ("line", num(*line)),

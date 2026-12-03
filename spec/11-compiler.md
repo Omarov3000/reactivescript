@@ -297,8 +297,9 @@ TY-1c), so every position has to cross between `.rx` and the projection.
 - **CP-8e (the editor).** An editor's parse recovers: a declaration that
   does not parse is a parse error on its line and is skipped to the next
   line that starts at column 0, and a missing expression is an empty name,
-  so the rest of the module still checks and projects. On a module that
-  parses, the recovering parse gives the strict parse's tree and no errors
+  so the rest of the module still checks and projects. Each recovery loop
+  consumes input on every turn or stops. A file stops at 32 syntax diagnostics.
+  On a module that parses, the recovering parse gives the strict parse's tree and no errors
   (`rxc conform` checks it on every program). `rxc serve` answers a
   language server a line at a time: per file, with the editor's unsaved
   text as overlays, the projection with its mappings (exact text) and

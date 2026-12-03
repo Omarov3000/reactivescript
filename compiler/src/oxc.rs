@@ -278,6 +278,7 @@ impl<'a> Build<'a> {
             E::Bool(v) => Expression::new_boolean_literal(SPAN, *v, b),
             E::Null => Expression::new_null_literal(SPAN, b),
             E::Member(..) | E::Index(..) | E::Call(..) => self.link(e),
+            E::New(f, args) => Expression::new_new_expression(SPAN, self.expr(f), None, self.args(args), b),
             E::Arrow { params, body, is_async } => {
                 let body = match body {
                     Body::Expr(x) => ArrowFunctionBody::from(self.expr(x)),

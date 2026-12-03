@@ -10,10 +10,12 @@ AC-1…AC-5 (S-store-1…5, S-solid-8/9/15/20/26/32…35/37). Optimistic path wr
 
 ## ST — Structured values
 
-- **ST-1 (Structured vs atomic is the type).** A source or equation whose
-  value is an object or array is structured; there is no separate store
-  primitive. Atomic lowers to `createSignal`/`createMemo`, structured to
-  `createStore`/`createProjection`.
+- **ST-1 (Structured vs atomic is the type).** A source or equation's value
+  is structured only if it is an array or an object whose prototype is
+  `Object.prototype` or null. Every other object is atomic and held by
+  reference, including a foreign class instance nested within a store.
+  Atomic values lower to `createSignal` or `createMemo`. Structured values
+  lower to `createStore` or `createProjection`.
 - **ST-2 (Dependencies are per object identity, per key).** A read of `o.k`
   depends on `(o, k)`; a read of a reactive name depends on its root. Reaching
   `o` through `x` tracks every step. A shared object reached through two

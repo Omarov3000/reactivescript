@@ -311,7 +311,13 @@ impl<'o> Walker<'o> {
             return;
         }
         match &x.k {
-            ExprKind::Fn { .. } | ExprKind::ServerFn { .. } | ExprKind::Draft { .. } | ExprKind::Pending(_) | ExprKind::Latest(_) | ExprKind::Lit(_) | ExprKind::Pre { .. } | ExprKind::Peek(_) | ExprKind::StyleMap { .. } => {}
+            ExprKind::Fn { .. } | ExprKind::ServerFn { .. } | ExprKind::Draft { .. } | ExprKind::Pending(_) | ExprKind::Latest(_) | ExprKind::Lit(_) | ExprKind::View(_) | ExprKind::Pre { .. } | ExprKind::Peek(_) | ExprKind::StyleMap { .. } => {}
+            ExprKind::New { f, args, .. } => {
+                self.read(f, st, sh, local, depth);
+                for arg in args {
+                    self.read(arg, st, sh, local, depth);
+                }
+            }
             ExprKind::Call { f, args, .. } => {
                 let c = called_closure(x, local);
                 if !self.action && c.is_none() && self.joins.is_none() {
@@ -427,9 +433,9 @@ impl<'o> Walker<'o> {
             return;
         }
         match &x.k {
-            ExprKind::Fn { .. } | ExprKind::ServerFn { .. } | ExprKind::Draft { .. } | ExprKind::Pending(_) | ExprKind::Latest(_) | ExprKind::Lit(_) | ExprKind::Pre { .. } | ExprKind::Peek(_) | ExprKind::StyleMap { .. } | ExprKind::Await { .. } => {}
+            ExprKind::Fn { .. } | ExprKind::ServerFn { .. } | ExprKind::Draft { .. } | ExprKind::Pending(_) | ExprKind::Latest(_) | ExprKind::Lit(_) | ExprKind::View(_) | ExprKind::Pre { .. } | ExprKind::Peek(_) | ExprKind::StyleMap { .. } | ExprKind::Await { .. } => {}
             ExprKind::Id(_) | ExprKind::Use(_) | ExprKind::Member { .. } | ExprKind::Index { .. } => {}
-            ExprKind::Call { f, args, .. } => {
+            ExprKind::Call { f, args, .. } | ExprKind::New { f, args, .. } => {
                 self.deps(f, st, sh, out);
                 for a in args {
                     self.deps(a, st, sh, out);

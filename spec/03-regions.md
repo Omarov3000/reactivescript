@@ -130,6 +130,14 @@ A component is a function from a props value to a region whose tail is a view.
   `(props: P) => View` when passed as a prop or stored in a record.
   A dot-separated member tag such as `<props.row title={title} />` applies
   that value in markup. Each application owns its own component region.
+  An uppercase name imported from JS or TypeScript may also be applied as a
+  tag when its declaration gives it a Solid component type. Its application
+  and props are checked by the TypeScript projection, as for a member tag.
+  A JS component has no ReactiveScript context requirements for RG-7b's
+  static application check.
+  A component value supplied directly to an imported JS function or as a
+  renderer prop of a JS component is callable by Solid. Each callback call
+  applies the component with the owner at that call and the supplied props.
 - **RG-4b (Props are one structured equation).** `props` is a single value
   whose fields are equations: `props.x` and `{ x } = props` are projections and
   keep updating. A prop is never a snapshot unless the body takes one (E-4,
@@ -140,9 +148,13 @@ A component is a function from a props value to a region whose tail is a view.
   (S-check-1; before 2026-11-14 it read `undefined` silently).
 - **RG-4c (Children).** `children` is a view value evaluated in the *caller's*
   region: its readers are the caller's, its lifetime is the caller's, and the
-  child only decides where it is placed. A child that needs to create its
+  child only decides where it is placed. An application with no child markup
+  keeps the supplied children prop, or leaves it absent. A child that needs to create its
   content more than once, or conditionally own it, takes a component-valued
   prop and applies it with a member tag.
+  A named prop can also receive caller-owned markup, for example
+  `<Screens missing={<p>Missing</p>} />`. That view is created once for
+  the application's lifetime and follows the same scope as children.
 - **RG-4d (No return channel).** A component body evaluates to its view and
   nothing else. To expose a value upward, the caller passes a handler (or an
   action) the child calls: a source passed as a prop is read-only in the child

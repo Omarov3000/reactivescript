@@ -67,6 +67,15 @@ if (!check || check === "event") {
   console.log("✓ an installed event dispatch selects the current handler");
 }
 
+if (!check || check === "aria") {
+  const app = createApp({});
+  assert.equal(app.aria(true), "true");
+  assert.equal(app.aria(false), "false");
+  assert.equal(app.aria(undefined), undefined);
+  assert.equal(app.aria("mixed"), "mixed");
+  console.log("✓ ARIA boolean values remain explicit true and false tokens");
+}
+
 if (!check || check === "foreign") {
   const { dispose, invoke, argument } = createRoot(dispose => {
     const app = createApp({});

@@ -64,6 +64,25 @@ fn st(start: usize, k: StmtKind, c: &Cursor) -> Stmt {
     Stmt { k, span: Span::new(start, c.i) }
 }
 
+const MAX_PARSE_ERRORS: usize = 32;
+const PARSE_ERROR_LIMIT: &str = "PARSE_ERROR_LIMIT";
+
+/// A recovery loop must consume input on every iteration or leave the loop.
+/// Token-only loops advance on a delimiter or character. Loops that invoke a parser guard their
+/// next turn because recovery can return a placeholder without consuming any input.
+#[derive(Default)]
+struct Progress(Option<usize>);
+impl Progress {
+    fn next(&mut self, cursor: &Cursor) -> R<()> {
+        cursor.check_error_budget()?;
+        if self.0.is_some_and(|previous| cursor.i <= previous) {
+            return cursor.fail("parser could not recover here");
+        }
+        self.0 = Some(cursor.i);
+        Ok(())
+    }
+}
+
 /// A position in the source, in bytes, always on a char boundary. `peek` at the end is `'\0'` (the reference's `""`).
 pub struct Cursor<'a> {
     pub src: &'a str,
@@ -81,16 +100,38 @@ impl<'a> Cursor<'a> {
     pub fn new(src: &'a str) -> Self {
         Cursor { src, i: 0, recover: false, errors: vec![], pending: vec![], temps: 0 }
     }
+    fn check_error_budget(&self) -> R<()> {
+        if self.errors.len() >= MAX_PARSE_ERRORS {
+            return Err(ParseError("parse diagnostic limit reached".into(), Some(self.i), None, PARSE_ERROR_LIMIT));
+        }
+        Ok(())
+    }
     /// What `fail` would return, recorded instead (`recover`).
-    fn note(&mut self, msg: &str) {
+    fn note(&mut self, msg: &str) -> R<()> {
+        self.check_error_budget()?;
         if let Err(e) = self.fail::<()>(msg) {
             self.errors.push(e);
         }
+        self.check_error_budget()
+    }
+    fn recover_line(&mut self, start: usize, diagnostic_count: usize, error: ParseError) -> bool {
+        if error.3 == PARSE_ERROR_LIMIT {
+            return false;
+        }
+        // Notes from a discarded declaration no longer describe the projected tree.
+        self.errors.truncate(diagnostic_count);
+        self.errors.push(error);
+        if self.check_error_budget().is_err() {
+            return false;
+        }
+        self.i = start;
+        skip_line(self);
+        true
     }
     /// A member's name; in an editor's parse, `x.` with none yet is `x.` with an empty one.
     fn member(&mut self) -> R<String> {
         if self.recover && self.peek_ident().is_none() {
-            self.note("member");
+            self.note("member")?;
             return Ok(String::new());
         }
         self.ident_or("member")
@@ -114,8 +155,6 @@ impl<'a> Cursor<'a> {
     pub fn bump(&mut self) {
         if let Some(c) = self.rest().chars().next() {
             self.i += c.len_utf8();
-        } else {
-            self.i += 1;
         }
     }
     pub fn ws(&mut self, newlines: bool) {
@@ -276,7 +315,8 @@ pub fn hint(src: &str, i: usize, msg: &str) -> Option<(&'static str, String)> {
     let i = i.min(src.len());
     let rest = &src[i..];
     let at = if !rest.is_empty() && !rest.split('\n').next().unwrap_or("").trim().is_empty() { i as i64 } else { src[..i].trim_end().len() as i64 - 1 };
-    let p = at.max(0) as usize;
+    let mut p = at.max(0) as usize;
+    while !src.is_char_boundary(p) { p -= 1; }
     let start = if p == 0 { 0 } else { src[..p].rfind('\n').map(|j| j + 1).unwrap_or(0) };
     let end = src[p..].find('\n').map(|j| p + j).unwrap_or(src.len());
     let line = src[start..end].trim();
@@ -307,7 +347,9 @@ pub fn parse_program(src: &str) -> R<Program> {
     let mut c = Cursor::new(src);
     let mut decls = vec![];
     c.ws(true);
+    let mut progress = Progress::default();
     while !c.eof() && looks_like_decl(&mut c) {
+        progress.next(&c)?;
         decls.extend(parse_decls1(&mut c)?);
         c.ws(true);
         c.eat(";");
@@ -342,35 +384,35 @@ pub fn parse_program_recovering(src: &str) -> (Program, Vec<ParseError>) {
     c.recover = true;
     let mut decls = vec![];
     c.ws(true);
+    let mut progress = Progress::default();
     while !c.eof() {
-        if !looks_like_decl(&mut c) {
-            let (at, n) = (c.i, c.errors.len());
-            match parse_markup(&mut c, Close::Top) {
-                Ok(view) if !view.is_empty() => {
-                    let mut errors = c.errors;
-                    errors.push(ParseError("line 1: markup at a module's top level (MO-1c)".into(), Some(at), None, "PARSE"));
-                    return (Program { decls, view, legacy_view: Some(true) }, errors);
+        let (at, n) = (c.i, c.errors.len());
+        if let Err(error) = progress.next(&c) {
+            if error.3 != PARSE_ERROR_LIMIT {
+                c.errors.push(error);
+            }
+            break;
+        }
+        let error = if looks_like_decl(&mut c) {
+            match parse_decls1(&mut c) {
+                Ok(d) => {
+                    decls.extend(d);
+                    None
                 }
-                Ok(_) => break,
-                Err(e) => {
-                    c.errors.truncate(n);
-                    c.errors.push(e);
-                    c.i = at;
-                    skip_line(&mut c);
-                }
+                Err(error) => Some(error),
             }
         } else {
-            let (at, n) = (c.i, c.errors.len());
-            match parse_decls1(&mut c) {
-                Ok(d) => decls.extend(d),
-                Err(e) => {
-                    // what the failed attempt noted on the way is moot: the declaration is out
-                    c.errors.truncate(n);
-                    c.errors.push(e);
-                    c.i = at;
-                    skip_line(&mut c);
+            match parse_markup(&mut c, Close::Top) {
+                Ok(view) if !view.is_empty() => {
+                    c.errors.push(ParseError("line 1: markup at a module's top level (MO-1c)".into(), Some(at), None, "PARSE"));
+                    return (Program { decls, view, legacy_view: Some(true) }, c.errors);
                 }
+                Ok(_) => break,
+                Err(error) => Some(error),
             }
+        };
+        if error.is_some_and(|error| !c.recover_line(at, n, error)) {
+            break;
         }
         c.ws(true);
         c.eat(";");
@@ -495,7 +537,9 @@ impl JsDecl {
 pub fn parse_declarations(src: &str) -> R<Vec<JsDecl>> {
     let mut c = Cursor::new(src);
     let mut out = vec![];
+    let mut progress = Progress::default();
     loop {
+        progress.next(&c)?;
         c.ws(true);
         if c.eof() {
             return Ok(out);
@@ -902,19 +946,37 @@ fn parse_decl_at(c: &mut Cursor) -> R<Decl> {
         c.ws(true);
         let pure = c.keyword("pure");
         c.ws(true);
+        let after_qualifiers = c.i;
+        let mut types_only = false;
+        if c.keyword("type") {
+            c.ws(true);
+            if c.peek_ident().as_deref() == Some("from") {
+                c.i = after_qualifiers;
+            } else {
+                types_only = true;
+            }
+        }
         let mut names = vec![];
         if c.eat("{") {
             c.ws(true);
             while !c.starts_with("}") {
-                let name = c.ident_or("import name")?;
+                let first = c.ident_or("import name")?;
                 c.ws(true);
+                let marked = first == "type" && !types_only && c.peek_ident().is_some_and(|next| next != "as");
+                let name = if marked {
+                    let name = c.ident_or("imported type name")?;
+                    c.ws(true);
+                    name
+                } else {
+                    first
+                };
                 let mut alias = name.clone();
                 if c.keyword("as") {
                     c.ws(true);
                     alias = c.ident_or("alias")?;
                     c.ws(true);
                 }
-                names.push(ImportName { name, alias });
+                names.push(ImportName { name, alias, type_only: types_only || marked });
                 if !c.eat(",") {
                     break;
                 }
@@ -923,7 +985,7 @@ fn parse_decl_at(c: &mut Cursor) -> R<Decl> {
             c.expect("}")?;
         } else {
             let name = c.ident_or("import name")?;
-            names.push(ImportName { name: "default".into(), alias: name });
+            names.push(ImportName { name: "default".into(), alias: name, type_only: types_only });
         }
         c.ws(true);
         if !c.keyword("from") {
@@ -1141,7 +1203,9 @@ fn parse_decl_at(c: &mut Cursor) -> R<Decl> {
         }
         c.expect("{")?;
         let mut decls = vec![];
+        let mut progress = Progress::default();
         loop {
+            progress.next(c)?;
             c.ws(true);
             if !looks_like_decl(c) {
                 break;
@@ -1216,7 +1280,9 @@ pub fn parse_block(c: &mut Cursor) -> R<Vec<Stmt>> {
     c.expect("{")?;
     c.ws(true);
     let mut out = vec![];
-    while !c.starts_with("}") {
+    let mut progress = Progress::default();
+    while !c.eof() && !c.starts_with("}") {
+        progress.next(c)?;
         out.push(parse_stmt(c)?);
         out.append(&mut c.pending);
         c.ws(true);
@@ -1231,7 +1297,9 @@ pub fn parse_stmts(src: &str) -> R<Vec<Stmt>> {
     let mut c = Cursor::new(src);
     let mut out = vec![];
     c.ws(true);
+    let mut progress = Progress::default();
     while !c.eof() {
+        progress.next(&c)?;
         out.push(parse_stmt(&mut c)?);
         out.append(&mut c.pending);
         c.ws(true);
@@ -1398,10 +1466,17 @@ fn parse_stmt(c: &mut Cursor) -> R<Stmt> {
                 let e = parse_expr(c)?;
                 return Ok(st(start, StmtKind::Write { target: Target { name: n, path, ctx: Some(ctx) }, e }, c));
             }
+            if c.starts_with("=") && !c.starts_with("==") && !c.starts_with("=>") {
+                return c.fail("write with `:=`");
+            }
         }
     }
     c.i = save;
-    Ok(st(start, StmtKind::Expr(parse_expr(c)?), c))
+    let expression = parse_expr(c)?;
+    if c.i == start {
+        return c.fail("statement");
+    }
+    Ok(st(start, StmtKind::Expr(expression), c))
 }
 
 // ---- expressions ----
@@ -1476,55 +1551,60 @@ fn parse_expr_no_catch(c: &mut Cursor) -> R<Expr> {
         return Ok(ex(start, ExprKind::Draft { seed: Box::new(seed), body }, c));
     }
     {
-        // 07 §3: TS arrow functions, verbatim — `x => e`, `(a, b) => e`
+        // Try the arrow signature before parsing a parenthesized expression.
         let save = c.i;
         let mut params = vec![];
-        let mut ok = false;
-        if c.peek() == '(' {
-            c.bump();
-            c.ws(true);
-            ok = true;
-            while !c.starts_with(")") {
-                match c.ident() {
-                    Some(id) => params.push(id),
-                    None => {
-                        ok = false;
+        let mut ptypes = vec![];
+        let mut ret = None;
+        let ok = if c.eat("(") {
+            (|| -> R<bool> {
+                c.ws(true);
+                while !c.eat(")") {
+                    params.push(c.ident_or("param")?);
+                    c.ws(true);
+                    ptypes.push(if c.eat(":") {
+                        c.ws(true);
+                        Some(parse_type(c, false, true)?)
+                    } else {
+                        None
+                    });
+                    c.ws(true);
+                    if !c.eat(",") {
+                        c.expect(")")?;
                         break;
                     }
+                    c.ws(true);
                 }
-                c.ws(true);
-                if !c.eat(",") {
-                    break;
-                }
-                c.ws(true);
-            }
-            if ok && c.eat(")") {
+                ret = opt_type(c, false)?;
                 c.ws(false);
-                ok = c.starts_with("=>");
-            } else {
-                ok = false;
-            }
-        } else if let Some(id) = c.ident() {
-            if !is_kw(&id) {
-                params.push(id);
-                c.ws(false);
-                ok = c.starts_with("=>");
-            }
-        }
+                Ok(c.starts_with("=>"))
+            })().unwrap_or(false)
+        } else if let Some(id) = c.ident().filter(|id| !is_kw(id)) {
+            params.push(id);
+            c.ws(false);
+            c.starts_with("=>")
+        } else {
+            false
+        };
         if ok {
+            if ptypes.iter().all(Option::is_none) {
+                ptypes.clear();
+            }
             c.expect("=>")?;
             c.ws(true);
             if c.peek() == '{' {
                 let at = c.i;
-                if let Ok(stmts) = parse_block(c) {
-                    if stmts.iter().any(|st| !matches!(&st.k, StmtKind::Expr(Expr { k: ExprKind::Id(_), .. }))) {
-                        return Ok(ex(start, ExprKind::Fn { params, body: Box::new(Expr::made(ExprKind::Lit(Lit::Undefined))), stmts: Some(stmts) }, c));
+                match parse_block(c) {
+                    Ok(stmts) if stmts.iter().any(|st| !matches!(&st.k, StmtKind::Expr(Expr { k: ExprKind::Id(_), .. }))) => {
+                        return Ok(ex(start, ExprKind::Fn { params, ptypes, ret, body: Box::new(Expr::made(ExprKind::Lit(Lit::Undefined))), stmts: Some(stmts) }, c));
                     }
+                    Err(error) if matches!(error.3, "ASSIGNMENT" | PARSE_ERROR_LIMIT) => return Err(error),
+                    _ => {}
                 }
                 c.i = at;
             }
             let body = parse_expr(c)?;
-            return Ok(ex(start, ExprKind::Fn { params, body: Box::new(body), stmts: None }, c));
+            return Ok(ex(start, ExprKind::Fn { params, ptypes, ret, body: Box::new(body), stmts: None }, c));
         }
         c.i = save;
     }
@@ -1546,7 +1626,7 @@ fn parse_expr_no_catch(c: &mut Cursor) -> R<Expr> {
         c.expect("=>")?;
         c.ws(true);
         let body = parse_expr(c)?;
-        return Ok(ex(start, ExprKind::Fn { params, body: Box::new(body), stmts: None }, c));
+        return Ok(ex(start, ExprKind::Fn { params, ptypes: vec![], ret: None, body: Box::new(body), stmts: None }, c));
     }
     let cond = parse_bin(c, 0)?;
     c.ws(false);
@@ -1604,6 +1684,15 @@ fn parse_bin(c: &mut Cursor, lvl: usize) -> R<Expr> {
 fn parse_unary(c: &mut Cursor) -> R<Expr> {
     c.ws(true);
     let start = c.i;
+    if c.starts_with("new") && c.keyword("new") {
+        c.ws(true);
+        let target = parse_primary(c)?;
+        let f = parse_postfix_from(c, target, false)?;
+        let types = call_type_arguments(c);
+        let args = if c.eat("(") { parse_arguments(c)? } else { vec![] };
+        let value = ex(start, ExprKind::New { f: Box::new(f), args, types }, c);
+        return parse_postfix_from(c, value, true);
+    }
     let op = if c.keyword("typeof") {
         Some("typeof")
     } else if c.eat("!") {
@@ -1758,22 +1847,37 @@ fn call_type_arguments(c: &mut Cursor) -> Option<String> {
     None
 }
 
+fn parse_arguments(c: &mut Cursor) -> R<Vec<Expr>> {
+    c.ws(true);
+    let mut args = vec![];
+    let mut progress = Progress::default();
+    while !c.eof() && !c.starts_with(")") {
+        progress.next(c)?;
+        args.push(parse_expr(c)?);
+        c.ws(true);
+        if !c.eat(",") {
+            break;
+        }
+        c.ws(true);
+    }
+    c.expect(")")?;
+    Ok(args)
+}
+
 fn parse_postfix(c: &mut Cursor) -> R<Expr> {
-    let mut e = parse_primary(c)?;
+    let primary = parse_primary(c)?;
+    parse_postfix_from(c, primary, true)
+}
+
+fn parse_postfix_from(c: &mut Cursor, mut e: Expr, calls: bool) -> R<Expr> {
     let start = e.span.start as usize;
+    let mut progress = Progress::default();
     loop {
-        let opt = c.eat("?.");
-        let types = call_type_arguments(c);
-        if c.eat("(") {
-            c.ws(true);
-            let mut args = vec![];
-            while !c.starts_with(")") {
-                args.push(parse_expr(c)?);
-                c.ws(true);
-                if !c.eat(",") { break; }
-                c.ws(true);
-            }
-            c.expect(")")?;
+        progress.next(c)?;
+        let opt = calls && c.eat("?.");
+        let types = if calls { call_type_arguments(c) } else { None };
+        if calls && c.eat("(") {
+            let args = parse_arguments(c)?;
             e = ex(start, ExprKind::Call { f: Box::new(e), args, opt, types }, c);
         } else if c.eat("[") {
             c.ws(true);
@@ -1785,6 +1889,9 @@ fn parse_postfix(c: &mut Cursor) -> R<Expr> {
             let p = c.member()?;
             e = ex(start, ExprKind::Member { o: Box::new(e), p, opt }, c);
         } else {
+            if !calls && c.starts_with("?.") {
+                return c.fail("a constructor cannot be an optional chain");
+            }
             return Ok(e);
         }
     }
@@ -1815,6 +1922,68 @@ fn parse_regexp(c: &mut Cursor, start: usize) -> R<Expr> {
     }
     c.fail("unterminated regular expression")
 }
+/// Decode an ECMAScript escape after its backslash. Both literal forms use cooked
+/// strings, while raw JSX text is scanned separately.
+fn string_escape(c: &mut Cursor, out: &mut String) -> R<()> {
+    if c.eof() {
+        return c.fail("character after string escape");
+    }
+    let ch = c.peek();
+    c.bump();
+    let value = match ch {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'b' => '\x08',
+        'f' => '\x0c',
+        'v' => '\x0b',
+        '0' if !c.peek().is_ascii_digit() => '\0',
+        '0'..='9' => return c.fail("numeric escape must be hexadecimal or Unicode"),
+        '\r' => {
+            c.eat("\n");
+            return Ok(());
+        }
+        '\n' | '\u{2028}' | '\u{2029}' => return Ok(()),
+        'x' => char::from_u32(escape_hex(c, Some(2))?).expect("two hex digits form a scalar"),
+        'u' => {
+            let braced = c.eat("{");
+            let mut value = escape_hex(c, if braced { None } else { Some(4) })?;
+            if braced {
+                c.expect("}")?;
+            } else if (0xd800..=0xdbff).contains(&value) && c.eat("\\u") {
+                let low = escape_hex(c, Some(4))?;
+                if !(0xdc00..=0xdfff).contains(&low) {
+                    return c.fail("expected a low surrogate in Unicode escape");
+                }
+                value = 0x10000 + ((value - 0xd800) << 10) + (low - 0xdc00);
+            }
+            let Some(ch) = char::from_u32(value) else { return c.fail("Unicode escape must denote a Unicode scalar or paired surrogates") };
+            ch
+        }
+        ch => ch,
+    };
+    out.push(value);
+    Ok(())
+}
+
+fn escape_hex(c: &mut Cursor, width: Option<usize>) -> R<u32> {
+    let mut value = 0u32;
+    let mut digits = 0;
+    while width.is_none_or(|width| digits < width) {
+        let Some(digit) = c.peek().to_digit(16) else { break };
+        c.bump();
+        digits += 1;
+        value = value * 16 + digit;
+        if value > 0x10ffff {
+            return c.fail("Unicode escape is out of range");
+        }
+    }
+    if digits == 0 || width.is_some_and(|width| digits != width) {
+        return c.fail("invalid hexadecimal escape");
+    }
+    Ok(value)
+}
+
 fn parse_primary(c: &mut Cursor) -> R<Expr> {
     c.ws(true);
     let start = c.i;
@@ -1864,13 +2033,12 @@ fn parse_primary(c: &mut Cursor) -> R<Expr> {
                 c.expect("}")?;
                 continue;
             }
-            if c.peek() == '\\' {
+            if c.eat("\\") {
+                string_escape(c, &mut s)?;
+            } else {
+                s.push(c.peek());
                 c.bump();
             }
-            if !c.eof() {
-                s.push(c.peek());
-            }
-            c.bump();
         }
         c.expect("`")?;
         if !s.is_empty() || parts.is_empty() {
@@ -1882,13 +2050,12 @@ fn parse_primary(c: &mut Cursor) -> R<Expr> {
         c.bump();
         let mut s = String::new();
         while !c.eof() && c.peek() != ch {
-            if c.peek() == '\\' {
+            if c.eat("\\") {
+                string_escape(c, &mut s)?;
+            } else {
+                s.push(c.peek());
                 c.bump();
             }
-            if !c.eof() {
-                s.push(c.peek());
-            }
-            c.bump();
         }
         c.expect(&ch.to_string())?;
         return Ok(ex(start, ExprKind::Lit(Lit::Str(s)), c));
@@ -1908,7 +2075,9 @@ fn parse_primary(c: &mut Cursor) -> R<Expr> {
     if c.eat("[") {
         c.ws(true);
         let mut items = vec![];
-        while !c.starts_with("]") {
+        let mut progress = Progress::default();
+        while !c.eof() && !c.starts_with("]") {
+            progress.next(c)?;
             let s0 = c.i;
             if c.eat("...") {
                 c.ws(true);
@@ -1928,7 +2097,9 @@ fn parse_primary(c: &mut Cursor) -> R<Expr> {
     if c.eat("{") {
         c.ws(true);
         let mut fields = vec![];
-        while !c.starts_with("}") {
+        let mut progress = Progress::default();
+        while !c.eof() && !c.starts_with("}") {
+            progress.next(c)?;
             if c.eat("...") {
                 c.ws(true);
                 fields.push(Field::Spread(parse_expr(c)?));
@@ -1995,7 +2166,7 @@ fn parse_primary(c: &mut Cursor) -> R<Expr> {
         return Ok(ex(start, ExprKind::Lit(Lit::Null), c));
     }
     if c.recover && (c.i == 0 || c.src.as_bytes()[c.i - 1] == b'\n') && looks_like_decl(c) {
-        c.note("expression");
+        c.note("expression")?;
         return Ok(ex(start, ExprKind::Id(String::new()), c));
     }
     if let Some(id) = c.ident() {
@@ -2003,7 +2174,7 @@ fn parse_primary(c: &mut Cursor) -> R<Expr> {
     }
     if c.recover {
         // a missing expression; what follows (on its own line) is the next declaration's
-        c.note("expression");
+        c.note("expression")?;
         return Ok(ex(start, ExprKind::Id(String::new()), c));
     }
     c.fail("expression")
@@ -2029,7 +2200,9 @@ fn parse_markup(c: &mut Cursor, close: Close) -> R<Vec<Markup>> {
         Close::Tag(t) => Some(t.clone()),
     };
     let mut broke = false;
+    let mut progress = Progress::default();
     loop {
+        progress.next(c)?;
         let start = c.i;
         if in_element {
             let mut s = String::new();
@@ -2254,7 +2427,9 @@ fn parse_control(c: &mut Cursor) -> R<Option<Markup>> {
 /// A reactive block body: declarations, then markup, up to the closing `}` (03).
 fn parse_block_body(c: &mut Cursor) -> R<(Vec<Decl>, Vec<Markup>)> {
     let mut decls = vec![];
+    let mut progress = Progress::default();
     loop {
+        progress.next(c)?;
         c.ws(true);
         if !looks_like_decl(c) {
             break;
@@ -2326,7 +2501,9 @@ fn parse_element(c: &mut Cursor) -> R<Markup> {
         return Ok(mk(MarkupKind::Style(css)));
     }
     let mut attrs = vec![];
+    let mut progress = Progress::default();
     loop {
+        progress.next(c)?;
         c.ws(true);
         if c.eat("/>") {
             return Ok(mk(MarkupKind::El { tag, attrs, children: vec![] }));
@@ -2361,7 +2538,19 @@ fn parse_element(c: &mut Cursor) -> R<Markup> {
         c.ws(true);
         if c.eat("{") {
             c.ws(true);
-            let e = parse_expr(c)?;
+            let e = if (tag.contains('.') || tag.as_bytes()[0].is_ascii_uppercase())
+                && c.peek() == '<'
+                && !STYLE.is_match(c.rest())
+            {
+                let start = c.i;
+                let line = c.line();
+                let mut view = parse_element(c)?;
+                view.span = Span::new(start, c.i);
+                view.line = Some(line);
+                ex(start, ExprKind::View(Box::new(view)), c)
+            } else {
+                parse_expr(c)?
+            };
             attrs.push(Attr { name, e, span });
             c.ws(true);
             c.expect("}")?;
@@ -2400,6 +2589,14 @@ mod recovering {
         assert_eq!(names(&p), ["a", "b", "App"]);
         assert_eq!(errs.len(), 2);
         assert!(parse_program(src).is_err());
+    }
+
+    #[test]
+    fn recovery_stops_at_the_diagnostic_limit() {
+        let source = format!("{}\nlast = 1", "broken = }\n".repeat(4 * MAX_PARSE_ERRORS));
+        let (program, errors) = parse_program_recovering(&source);
+        assert_eq!(errors.len(), MAX_PARSE_ERRORS);
+        assert!(!names(&program).contains(&"last".into()));
     }
 
     #[test]

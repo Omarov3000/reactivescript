@@ -474,7 +474,7 @@ pub(crate) fn children<'a>(n: Node<'a>, paths: bool) -> Vec<Node<'a>> {
     let ss = |out: &mut Vec<Node<'a>>, ss: &'a [Stmt]| out.extend(ss.iter().map(Node::S));
     match n {
         Node::E(e) => match &e.k {
-            ExprKind::Lit(_) | ExprKind::Id(_) | ExprKind::Use(_) | ExprKind::StyleMap { .. } => {}
+            ExprKind::Lit(_) | ExprKind::Id(_) | ExprKind::Use(_) | ExprKind::StyleMap { .. } | ExprKind::View(_) => {}
             ExprKind::Bin { l, r, .. } => out.extend([Node::E(l), Node::E(r)]),
             ExprKind::Un { e, .. } | ExprKind::Cast { e, .. } | ExprKind::Peek(e) | ExprKind::Latest(e) | ExprKind::Pending(e) | ExprKind::Spread(e) | ExprKind::Omit { e, .. } | ExprKind::Throw(e) => out.push(Node::E(e)),
             ExprKind::Pre { init, .. } => out.extend(init.iter().map(|x| Node::E(x))),
@@ -486,7 +486,7 @@ pub(crate) fn children<'a>(n: Node<'a>, paths: bool) -> Vec<Node<'a>> {
             ExprKind::Tpl(parts) => out.extend(parts.iter().filter_map(|p| if let TplPart::Expr(e) = p { Some(Node::E(e)) } else { None })),
             ExprKind::Member { o, .. } => out.push(Node::E(o)),
             ExprKind::Index { o, i, .. } => out.extend([Node::E(o), Node::E(i)]),
-            ExprKind::Call { f, args, .. } => {
+            ExprKind::Call { f, args, .. } | ExprKind::New { f, args, .. } => {
                 out.push(Node::E(f));
                 out.extend(args.iter().map(Node::E));
             }
@@ -547,7 +547,7 @@ pub(crate) fn children<'a>(n: Node<'a>, paths: bool) -> Vec<Node<'a>> {
 pub(crate) fn free_names(e: &Expr, bound: &HashSet<String>, out: &mut IndexSet<String>) {
     let go = |x: &Expr, out: &mut IndexSet<String>| free_names(x, bound, out);
     match &e.k {
-        ExprKind::Lit(_) | ExprKind::Use(_) => {}
+        ExprKind::Lit(_) | ExprKind::Use(_) | ExprKind::View(_) => {}
         ExprKind::Id(n) => {
             if !bound.contains(n) {
                 out.insert(n.clone());
@@ -587,7 +587,7 @@ pub(crate) fn free_names(e: &Expr, bound: &HashSet<String>, out: &mut IndexSet<S
             go(o, out);
             go(i, out);
         }
-        ExprKind::Call { f, args, .. } => {
+        ExprKind::Call { f, args, .. } | ExprKind::New { f, args, .. } => {
             go(f, out);
             for a in args {
                 go(a, out);
@@ -607,7 +607,7 @@ pub(crate) fn free_names(e: &Expr, bound: &HashSet<String>, out: &mut IndexSet<S
                 }
             }
         }
-        ExprKind::Fn { params, body, stmts } => {
+        ExprKind::Fn { params, body, stmts, .. } => {
             let mut b = bound.clone();
             b.extend(params.iter().cloned());
             free_names(body, &b, out);
@@ -1238,7 +1238,7 @@ impl<'a> Checker<'a> {
             }
             match d {
                 Decl::Import { names, pure, fails, side, line, .. } => {
-                    for n in names {
+                    for n in names.iter().filter(|n| !n.type_only) {
                         let mut s = Sym::new(SymKind::Import, &n.alias, region, *line as i64);
                         s.io = !pure;
                         s.rejects = Some(fails.clone().unwrap_or_else(|| vec!["Error".into()]).into_iter().collect());
@@ -1438,7 +1438,7 @@ impl<'a> Checker<'a> {
         if fails.is_some() {
             self.err("IMPORT_ROW_MISMATCH", "MO-4", format!("`fails` asserts rows at the JS boundary; {} is .rx and its rows are its signature's", from));
         }
-        for ImportName { name, alias } in names {
+        for ImportName { name, alias, type_only } in names {
             let base = || Sym::new(SymKind::Import, alias, region, line);
             let Some(sig) = sig else {
                 self.bind(env, alias, base());
@@ -1449,6 +1449,7 @@ impl<'a> Checker<'a> {
                 self.bind(env, alias, base());
                 continue;
             };
+            if *type_only { continue; }
             let set = |v: &Vec<String>| -> IndexSet<String> { v.iter().cloned().collect() };
             let sym = match x {
                 ExportSig::Type => continue,
@@ -1537,7 +1538,7 @@ impl<'a> Checker<'a> {
         if fails.is_some() {
             self.err("IMPORT_ROW_MISMATCH", "MO-8", format!("{}'s rows are declared in {}: `fails` on the import cannot restate them", from, file));
         }
-        for ImportName { name, alias } in names {
+        for ImportName { name, alias, type_only } in names {
             let Some(x) = decls.iter().find(|y| y.name() == name) else {
                 self.err("NOT_EXPORTED", "MO-8", format!("{} declares no export {} (declare it, or it is not {}'s)", file, name, from));
                 let mut s = Sym::new(SymKind::Import, alias, region, line);
@@ -1545,6 +1546,7 @@ impl<'a> Checker<'a> {
                 self.bind(env, alias, s);
                 continue;
             };
+            if *type_only { continue; }
             match x {
                 JsDecl::Type { .. } => continue,
                 JsDecl::Error { .. } => {
@@ -2232,6 +2234,7 @@ impl<'a> Checker<'a> {
     fn expr(&mut self, e: &'a Expr, env: EId, ctx: Ctx, field: Option<&str>) {
         match &e.k {
             ExprKind::Lit(_) => {}
+            ExprKind::View(view) => self.markup(std::slice::from_ref(&**view), env, false),
             ExprKind::Id(name) => {
                 let s = self.resolve(name, env, ctx);
                 if let Some(s) = s {
@@ -2377,6 +2380,16 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            ExprKind::New { f, args, .. } => {
+                if !ctx.host {
+                    self.err("CONSTRUCTOR_SCOPE", "07", "constructors are only allowed in effect, action, or event-handler bodies. To construct from an equation, define a plain function in JS or TypeScript and import it".into());
+                    return;
+                }
+                self.expr(f, env, ctx, None);
+                for arg in args {
+                    self.expr(arg, env, ctx, None);
+                }
+            }
             ExprKind::Call { f, args, .. } => {
                 let mut callee = &**f;
                 while let ExprKind::Cast { e, .. } = &callee.k {
@@ -2463,7 +2476,7 @@ impl<'a> Checker<'a> {
                     self.expr(a, env, ctx, None);
                 }
             }
-            ExprKind::Fn { params, body, stmts } => {
+            ExprKind::Fn { params, body, stmts, .. } => {
                 let region = self.reg(env);
                 let inner = self.env(Some(env), region);
                 for p in params {
@@ -3016,8 +3029,11 @@ impl<'a> Checker<'a> {
                     if is_upper_tag(tag) {
                         let s = self.lookup(env, tag);
                         let is_comp = s.is_some_and(|s| self.syms[s].kind == SymKind::Comp);
-                        if !is_comp {
-                            self.err("UNKNOWN_COMPONENT", "RG-4a", format!("<{}> is not a component declared here", tag));
+                        if let Some(symbol) = s.filter(|symbol| self.syms[*symbol].kind == SymKind::Import) {
+                            // A host component's call signature and props are checked by the TSX projection.
+                            self.sided(symbol, Ctx::reactive());
+                        } else if !is_comp {
+                            self.err("UNKNOWN_COMPONENT", "RG-4a", format!("<{}> is not a component declared or imported here", tag));
                         }
                         for a in attrs {
                             let h = is_handler(&a.name);
@@ -4046,7 +4062,7 @@ impl<'a> Checker<'a> {
                 out.add(f);
                 out
             }
-            ExprKind::Fn { params, body, stmts } => {
+            ExprKind::Fn { params, body, stmts, .. } => {
                 if imp || stmts.is_some() {
                     return out;
                 }

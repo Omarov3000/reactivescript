@@ -17,6 +17,11 @@ const check = (name, ok, detail = "") => { if (!ok) fail++; console.log(`${ok ? 
 try {
   execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "conformance.mjs"], { cwd: here, stdio: "inherit" });
   execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "stream-regression.mjs"], { cwd: here, stdio: "inherit" });
+  execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "source-first-paint-catch.mjs"], { cwd: here, stdio: "inherit" });
+  execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "foreign-source-regression.mjs"], { cwd: here, stdio: "inherit" });
+  execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "renderer-callback.mjs"], { cwd: here, stdio: "inherit" });
+  execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "identity-region.mjs"], { cwd: here, stdio: "inherit" });
+  execFileSync(process.execPath, ["--conditions=browser", "--conditions=development", "string-escapes.mjs"], { cwd: here, stdio: "inherit" });
   const probe = `import("@reactivescript/runtime").then(m => console.log(Object.keys(m).sort().join(",")))`;
   for (const [cond, build] of [["browser", "web"], ["node", "server"]]) {
     const keys = execFileSync(process.execPath, ["--conditions=" + cond, "--input-type=module", "-e", probe], { cwd: tmp }).toString().trim();
@@ -61,6 +66,56 @@ createRoot(dispose => {
 `);
   execFileSync(process.execPath, ["--conditions=browser", "host-test.mjs"], { cwd: tmp, stdio: "inherit" });
   check("universal interpolation retains its text node on a recording host", true);
+  const propertyView = path.join(tmp, "property-view.rx");
+  writeFileSync(propertyView, `
+context label: string
+component Missing() {
+  text = use label
+  <p>{text}</p>
+}
+component Screens(props: { missing: View }) {
+  provide label = "inner"
+  <section>{props.missing}</section>
+}
+export default component App() {
+  provide label = "outer"
+  <Screens missing={<Missing />} />
+}
+`);
+  const property = JSON.parse(compile(propertyView, "ssr", null, true));
+  writeFileSync(path.join(tmp, "property-view.mjs"), property.modules[propertyView].code);
+  writeFileSync(path.join(tmp, "property-test.mjs"), `
+import view from "./property-view.mjs";
+import { createApp } from "@reactivescript/runtime";
+const app = createApp();
+let html = "";
+app.stream(view(app), { write: part => { html += part; }, end: () => console.log(html) });
+`);
+  const propertyHtml = execFileSync(process.execPath, ["--conditions=node", "property-test.mjs"], { cwd: tmp }).toString();
+  check("markup props render with the caller's context", />outer(?:<!--[^>]*-->)*<\/p>/.test(propertyHtml) && !propertyHtml.includes("inner"), propertyHtml.slice(0, 100));
+  const attributeView = path.join(tmp, "attribute-view.rx");
+  writeFileSync(attributeView, `
+component Child(props: { children?: View }) { <p>{props.children ?? "fallback"}</p> }
+export default component App() {
+  source expanded := false
+  <Child />
+  <Child {...{ children: "spread" }} />
+  <button aria-expanded={expanded}>Closed</button>
+  <button aria-expanded={true}>Open</button>
+}
+`);
+  const attributes = JSON.parse(compile(attributeView, "ssr", null, true));
+  writeFileSync(path.join(tmp, "attribute-view.mjs"), attributes.modules[attributeView].code);
+  writeFileSync(path.join(tmp, "attribute-test.mjs"), `
+import view from "./attribute-view.mjs";
+import { createApp } from "@reactivescript/runtime";
+const app = createApp();
+let html = "";
+app.stream(view(app), { write: part => { html += part; }, end: () => console.log(html) });
+`);
+  const attributeHtml = execFileSync(process.execPath, ["--conditions=node", "attribute-test.mjs"], { cwd: tmp }).toString();
+  check("absent and spread children render independently", />fallback(?:<!--[^>]*-->)*<\/p>/.test(attributeHtml) && />spread(?:<!--[^>]*-->)*<\/p>/.test(attributeHtml));
+  check("ARIA boolean attributes render both string states", attributeHtml.includes('aria-expanded="false"') && attributeHtml.includes('aria-expanded="true"'));
   const out = JSON.parse(compile(path.resolve(here, "../examples/todo.rx"), "ssr"));
   writeFileSync(path.join(tmp, "todo.mjs"), Object.values(out.modules)[0].code);
   writeFileSync(path.join(tmp, "ssr.mjs"), `import main from "./todo.mjs";\nimport { createApp } from "@reactivescript/runtime";\nconst app = createApp(); let html = "";\napp.stream(main(app), { write: s => { html += s; }, end: () => console.log(html) });\n`);

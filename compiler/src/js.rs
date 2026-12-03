@@ -13,6 +13,7 @@ pub enum E {
     Null,
     /// `f(args)`; an argument may be `E::Spread`
     Call(Box<E>, Vec<E>, bool),
+    New(Box<E>, Vec<E>),
     /// `o.p`, `o?.p`
     Member(Box<E>, String, bool),
     /// `o[i]`, `o?.[i]`

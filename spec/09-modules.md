@@ -166,6 +166,8 @@ export component Save(props: { v: unrendered action go catches(nothing) })
   `rejects(…)` defaults to `Error`. In every `.d.rx` — written for a JS
   module or printed for an `.rx` one — `pure fn` is pure, `fn` is io, and
   `action` is an action.
+  `import type { T }` and `import { value, type T }` bind names only for
+  type checking. They emit no runtime import for the type names.
 - **MO-8b.** With a declaration file, the file is the row, as a signature is
   for an `.rx` import (MO-4a): an import that names an undeclared export is
   `NOT_EXPORTED`; `pure` on the import must agree (`IMPORT_ROW_MISMATCH`

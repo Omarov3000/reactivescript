@@ -995,6 +995,25 @@ export default component App() {
 
 ## Components, regions and contexts
 
+### CONSTRUCTOR_SCOPE
+
+Use `new C(args)` in an action, effect, or event-handler body. For an equation, construct the value in a plain
+JavaScript or TypeScript function and import that function.
+
+```rx before
+export default component App() {
+  time = new Date(0)
+  <p>{time}</p>
+}
+```
+
+```rx after
+export default component App() {
+  action readTime() { log(new Date(0)) }
+  <button onClick={readTime}>Read time</button>
+}
+```
+
 ### UNBOUND
 
 The name is not declared where it is read. A component sees its declaration site, not its caller (RG-7a): pass the

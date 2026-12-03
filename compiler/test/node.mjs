@@ -1,5 +1,6 @@
 // The Node-API build loads on this platform and compiles a program for every target: what CI checks on each binary
 // before it is published. Usage: node test/node.mjs (after `npm run build`)
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -22,6 +23,21 @@ const invalidDeclaration = JSON.parse(analyze(declarationFile, "export pure fn g
 assert.equal(invalidDeclaration.diagnostics[0].code, "PARSE");
 assert.equal(invalidDeclaration.diagnostics[0].file, declarationFile);
 console.log("✓ standalone analysis uses the declaration grammar");
+
+const assignmentWitness = spawnSync(process.execPath, ["-e", `
+  const { analyze } = require(process.argv[1]);
+  console.log(analyze("assignment.rx", process.argv[2], ""));
+`, fileURLToPath(new URL("../index.js", import.meta.url)), `
+  export component App() {
+    action expand(node: HTMLDivElement) { node.hidden = true }
+    <div ref={expand} />
+  }
+`], { encoding: "utf8", timeout: 2_000, killSignal: "SIGKILL" });
+assert.equal(assignmentWitness.status, 0, assignmentWitness.error?.message ?? assignmentWitness.stderr);
+const assignmentDiagnostics = JSON.parse(assignmentWitness.stdout).diagnostics;
+assert.deepEqual(assignmentDiagnostics.map(d => d.code), ["ASSIGNMENT"]);
+assert.match(assignmentDiagnostics[0].message, /:=/);
+console.log("✓ recovering analysis returns one actionable member-assignment diagnostic");
 
 const examples = fileURLToPath(new URL("../../examples/", import.meta.url));
 let fail = 0;
@@ -233,4 +249,9 @@ if (!relOk) fail++;
 console.log(`${relOk ? "✓" : "✗"} a relative JS import stays an ES import${relOk ? "" : `: ${JSON.stringify(rel).slice(0, 300)}`}`);
 await import("./expressions.mjs");
 await import("./events.mjs");
+await import("./markup-props.mjs");
+await import("./view-props.mjs");
+await import("./typed-arrows.mjs");
+await import("./solid-component-import.mjs");
+await import("./constructors.mjs");
 process.exit(fail ? 1 : 0);

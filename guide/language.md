@@ -44,14 +44,15 @@ in JS; that holds for destructuring too. Mutation is only `:=` and `guess`. A re
 
 ## Expressions
 
-TypeScript's, minus assignment operators (`=`, `+=`, `++`), `this`, `function`, `async` and `new` on reactive
-values. Arrays and strings have their usual methods: `xs.filter(f)`, `xs.map(f)`, `xs.findIndex(f)`, `xs.some(f)`,
+TypeScript's, minus assignment operators (`=`, `+=`, `++`), `this`, `function` and `async`. Arrays and strings have their usual methods: `xs.filter(f)`, `xs.map(f)`, `xs.findIndex(f)`, `xs.some(f)`,
 `xs.length`, `s.trim()`. Added forms:
 
 JavaScript operators include `typeof`, `instanceof`, `in`, and unary `+`. Use regex literals
 such as `/\s+/u`, computed record keys such as `{ [id]: value }`, and optional calls such as
 `node?.query?.("input")`. Type assertions (`value as T`) and call type arguments (`read<T>()`)
-are kept for type checking and erased from JavaScript. A conditional's `?` may start the next line.
+are kept for type checking and erased from JavaScript. A conditional's `?` may start the next line. Use `new C(args)` inside an action,
+effect, or event-handler body. For an equation, construct the value in a plain JS or TypeScript function and import it.
+Arrow parameters and results can carry TypeScript types, as in `(value: string): number => value.length`.
 
 | Form | Meaning |
 | --- | --- |
@@ -89,7 +90,12 @@ component IssueList(props: { issues: Issue[] }) {
 
 - `{if c { … } else { … }}`, `{for x in xs { … }}`, `{loading … { … }}`, `{errored … { … }}` inside an element;
   the same without the outer braces at a block's top level. Each body may start with its own declarations.
+- To remount a region when a string or number changes, iterate the single value:
+  `for visit in [visitKey] { <Page visit={visit} /> }`. The row and its local state live for as
+  long as the value retains its identity (RG-2a).
 - Text follows JSX: line breaks between elements are not text. Write `{" "}` for a space between elements.
+  In a child expression, `{"first\nsecond"}` supplies an actual newline. Quoted attributes and template
+  literals also decode string escapes. Raw markup text keeps backslashes.
 - Events: `onClick={() => { … }}`, `onInput={(e) => { name := e.target.value }}`. An input shows a source with
   `value={name}`.
 
@@ -105,6 +111,8 @@ effect (count) { log($0) }   // runs after `count` changes; `$0` is its value (a
 
 - A write is `x := v`, `x.field := v`, `xs[i].done := v`, or functional `x := old => …` (applied to the slot as it
   stands at the write).
+- Arrays and plain objects track by field. A `Map`, `Set`, `Date`, or other class instance is held by
+  reference, including when nested in a store. A write to the containing slot publishes a replacement.
 - In a keyed source, `rows[i] := nextRow` updates the existing row when the key stays the same. Only readers of
   changed fields run. A different key changes list membership.
 - `let`/`const` (destructuring too: `let { a, b } = pair` takes snapshots), `if`, `try`/`catch`/`finally`, `return`, `throw` work as in TypeScript (no `for`/`while` loops:

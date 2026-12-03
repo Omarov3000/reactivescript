@@ -41,6 +41,7 @@ enum Kind {
     Acc,
     Src,
     Val,
+    Foreign,
     Fn,
     Ifn,
     /// MO-10: a declared JS primitive
@@ -419,8 +420,8 @@ impl<'p> Gen<'p> {
         self.begin_module(path, &p.decls);
         let mut deps: Vec<&str> = vec![];
         for d in &p.decls {
-            if let Decl::Import { resolved: Some(r), .. } = d {
-                if !deps.contains(&r.as_str()) {
+            if let Decl::Import { names, resolved: Some(r), .. } = d {
+                if names.iter().any(|n| !n.type_only && !import_binding(self.set, r, &n.name).is_type) && !deps.contains(&r.as_str()) {
                     deps.push(r);
                 }
             }
@@ -518,7 +519,7 @@ impl<'p> Gen<'p> {
                 if !self.js_import(from) {
                     continue;
                 }
-                let ns: Vec<(String, String)> = names.iter().filter(|n| !builtin(&n.name) && n.name != "log").map(|n| (n.name.clone(), format!("w${}", n.alias))).collect();
+                let ns: Vec<(String, String)> = names.iter().filter(|n| !n.type_only && !builtin(&n.name) && n.name != "log").map(|n| (n.name.clone(), format!("w${}", n.alias))).collect();
                 if !ns.is_empty() {
                     self.top.push(S::ImportNamed(ns, from.clone()));
                 }
@@ -538,7 +539,7 @@ impl<'p> Gen<'p> {
             ExprKind::ServerFn { params, body, .. } => self.server_hoist(name, params, body, true),
             ExprKind::Call { f, args, .. } if matches!(&f.k, ExprKind::Id(_)) => {
                 let ExprKind::Id(fname) = &f.k else { unreachable!() };
-                let found = self.mod_decls.iter().any(|d| matches!(d, Decl::Import { resolved: None, from, names, .. } if self.js_import(from) && names.iter().any(|n| &n.alias == fname)));
+                let found = self.mod_decls.iter().any(|d| matches!(d, Decl::Import { resolved: None, from, names, .. } if self.js_import(from) && names.iter().any(|n| !n.type_only && &n.alias == fname)));
                 if !found {
                     return fail(format!("{name}: a server fn's wrapper is a package's function (here, {fname})"));
                 }
@@ -575,7 +576,7 @@ impl<'p> Gen<'p> {
         for x in decls {
             match x {
                 Decl::Import { resolved: None, names, from, declared_errors, .. } => {
-                    for n in names {
+                    for n in names.iter().filter(|n| !n.type_only) {
                         if n.name == "log" || builtin(&n.name) {
                             continue;
                         }
@@ -755,6 +756,9 @@ impl<'p> Gen<'p> {
         let mut instantiated: HashSet<String> = HashSet::new();
         for d in decls {
             let Decl::Import { resolved: Some(r), names, .. } = d else { continue };
+            if !names.iter().any(|n| !n.type_only && !import_binding(self.set, r, &n.name).is_type) {
+                continue;
+            }
             let n0 = out.len();
             let iv = format!("__i{}", self.mod_index(r));
             if instantiated.insert(iv.clone()) {
@@ -763,7 +767,7 @@ impl<'p> Gen<'p> {
                 let key = if self.by_source { id(self.dep_var(r)) } else { str(self.out(r)) };
                 out.push(konst(iv.clone(), rtc("module", vec![key, id(self.dep_var(r))])));
             }
-            for n in names {
+            for n in names.iter().filter(|n| !n.type_only) {
                 let import = import_binding(self.set, r, &n.name);
                 if import.is_type {
                     continue; // a type binds nothing
@@ -783,7 +787,7 @@ impl<'p> Gen<'p> {
             match d {
                 Decl::Import { resolved: Some(_), .. } => {}
                 Decl::Import { names, side, declared_side, declared, .. } => {
-                    for n in names {
+                    for n in names.iter().filter(|n| !n.type_only) {
                         // MO-10a: a declared primitive
                         let x = declared.as_ref().and_then(|dp| self.set.declarations.get(dp)).and_then(|ds| ds.iter().find(|y| y.name() == n.name));
                         if let Some(JsDecl::Fn { params, refs, shape, instantiates: true, .. }) = x {
@@ -793,7 +797,8 @@ impl<'p> Gen<'p> {
                             self.set(env, &n.alias, b);
                             continue;
                         }
-                        let mut b = val(mg(&n.alias));
+                        let js = if n.alias.as_bytes().first().is_some_and(u8::is_ascii_uppercase) { cm(&n.alias) } else { mg(&n.alias) };
+                        let mut b = bind(Kind::Foreign, js);
                         b.client = *side == Some(crate::ast::Side::Client)
                             || declared_side.as_ref().is_some_and(|ds| ds.iter().any(|(k, s)| *k == n.name && *s == crate::ast::Side::Client));
                         self.set(env, &n.alias, b);
@@ -839,7 +844,7 @@ impl<'p> Gen<'p> {
         for d in decls {
             let Decl::Import { resolved: None, names, from, declared_errors, .. } = d else { continue };
             let n0 = out.len();
-            for n in names {
+            for n in names.iter().filter(|n| !n.type_only) {
                 let (name, alias) = (&n.name, &n.alias);
                 let v = if self.js_import(from) && !builtin(name) && name != "log" {
                     id(format!("w${alias}"))
@@ -857,8 +862,9 @@ impl<'p> Gen<'p> {
                 } else {
                     return fail(format!("{name} from \"{from}\" is not in the scenario prelude"));
                 };
-                out.push(konst(mg(alias), v));
-                out.push(sexpr(rtc("reg", vec![str(alias.clone()), obj(vec![("value", id(mg(alias)))])])));
+                let js = self.lookup(env, alias).unwrap().js;
+                out.push(konst(js.clone(), v));
+                out.push(sexpr(rtc("reg", vec![str(alias.clone()), obj(vec![("value", id(js))])])));
             }
             at(&mut out, n0, d.line());
         }
@@ -1454,11 +1460,32 @@ impl<'p> Gen<'p> {
         Ok(S::Func(Func { name: Some(cm(name)), params: vec![P::Id(mg(props))], directives: vec![], body, is_async: false, generator: false }))
     }
 
+    fn foreign_callee(&self, e: &Expr, env: Env) -> bool {
+        match &e.k {
+            ExprKind::Id(name) => self.lookup(env, name).is_some_and(|b| b.kind == Kind::Foreign),
+            ExprKind::Member { o, .. } | ExprKind::Index { o, .. } => self.foreign_callee(o, env),
+            ExprKind::Cast { e, .. } => self.foreign_callee(e, env),
+            _ => false,
+        }
+    }
+
+    fn foreign_argument(e: &Expr, value: E) -> E {
+        match e.k {
+            ExprKind::Lit(_) | ExprKind::Fn { .. } | ExprKind::Rec(_) | ExprKind::Arr(_) => value,
+            _ => rtc("foreignValue", vec![value]),
+        }
+    }
+
     // ---- expressions
     fn expr(&mut self, e: &Expr, env: Env, ctx: &Ctx) -> R<E> {
         let sub = Ctx { tail: false, ..ctx.clone() };
         Ok(match &e.k {
             ExprKind::Lit(l) => lit(l),
+            ExprKind::View(view) => {
+                let rendered = self.region_fn(&[], std::slice::from_ref(&**view), env, None, None, None)?;
+                call(rendered, vec![])
+            }
+
             ExprKind::Id(n) => self.reference(n, env, ctx)?,
             ExprKind::Pre { name, init } => {
                 let i = match init {
@@ -1521,11 +1548,20 @@ impl<'p> Gen<'p> {
                 if let Some(n) = name {
                     self.set(inner, n, val(mg(n)));
                 }
-                let body = self.expr(x, env, &sub)?;
+                let tail_answer = ctx.tail && !ctx.imp && matches!(x.k, ExprKind::Await { stream: false, .. });
+                let body = self.expr(x, env, if tail_answer { ctx } else { &sub })?;
                 let cls = self.classes(classes.as_deref(), env)?;
-                let a = self.expr(alt, inner, &sub)?;
+                let test = arrow(&["__e"], rtc("isA", vec![id("__e"), cls]));
                 let p = name.as_ref().map(|n| mg(n)).unwrap_or("__e".into());
-                rtc(if ctx.imp { "tryCatch" } else { "catchRead" }, vec![thunk(body), arrow(&["__e"], rtc("isA", vec![id("__e"), cls])), arrow(&[&p], a)])
+                let fallback = arrow(&[&p], self.expr(alt, inner, &sub)?);
+                if tail_answer {
+                    // ST-5: the standing question takes the caught rejection as its answer. R-7 still supplies its seed.
+                    let protected = rtc("settle", vec![body, id("__match"), id("__alt")]);
+                    let take = rtc("tryCatch", vec![thunk(protected), id("__match"), id("__alt")]);
+                    call(arrow(&["__match", "__alt"], take), vec![test, fallback])
+                } else {
+                    rtc(if ctx.imp { "tryCatch" } else { "catchRead" }, vec![thunk(body), test, fallback])
+                }
             }
             ExprKind::Tpl(parts) => {
                 let mut xs = vec![];
@@ -1553,6 +1589,16 @@ impl<'p> Gen<'p> {
             }
             // 07 CSS-5
             ExprKind::StyleMap { css, line } => self.class_map(css, *line)?,
+            ExprKind::New { f, args, .. } => {
+                let foreign = self.foreign_callee(f, env);
+                let constructor = self.expr(f, env, &Ctx { path: true, ..sub.clone() })?;
+                let mut values = Vec::new();
+                for arg in args {
+                    let value = self.expr(arg, env, &Ctx { path: false, ..sub.clone() })?;
+                    values.push(if foreign { Self::foreign_argument(arg, value) } else { value });
+                }
+                E::New(Box::new(constructor), values)
+            }
             ExprKind::Call { f, args, opt, .. } => {
                 // AC-6: Solid's until; the predicate is reactive scope
                 if let (ExprKind::Id(n), Some(Expr { k: ExprKind::Fn { body, .. }, .. })) = (&f.k, args.first()) {
@@ -1570,10 +1616,12 @@ impl<'p> Gen<'p> {
                         return Ok(rtc(n, xs));
                     }
                 }
+                let foreign = self.foreign_callee(f, env);
                 let callee = self.expr(f, env, &Ctx { path: true, ..sub.clone() })?;
                 let mut xs = vec![];
                 for a in args {
-                    xs.push(self.expr(a, env, &Ctx { path: false, ..sub.clone() })?);
+                    let value = self.expr(a, env, &Ctx { path: false, ..sub.clone() })?;
+                    xs.push(if foreign { Self::foreign_argument(a, value) } else { value });
                 }
                 E::Call(Box::new(callee), xs, *opt)
             }
@@ -1598,7 +1646,7 @@ impl<'p> Gen<'p> {
                 }
                 E::Obj(ps)
             }
-            ExprKind::Fn { params, body, stmts } => {
+            ExprKind::Fn { params, body, stmts, .. } => {
                 let inner = self.params(env, params);
                 let ps: Vec<P> = params.iter().map(|p| P::Id(mg(p))).collect();
                 let host = ctx.host || ctx.event;
@@ -1869,6 +1917,15 @@ impl<'p> Gen<'p> {
     }
     fn element_attr(&mut self, name: &str, e: &Expr, env: Env) -> R<(String, AttrValue)> {
         let attr = self.attr(name, e, env)?;
+        if name.starts_with("aria-") {
+            let (name, AttrValue::Expr(value)) = attr else { unreachable!() };
+            let value = match value {
+                E::Bool(value) => str(value.to_string()),
+                E::Str(_) | E::Num(_) | E::Null => value,
+                value => rtc("aria", vec![value]),
+            };
+            return Ok((name, AttrValue::Expr(value)));
+        }
         let stable = match &e.k {
             ExprKind::Fn { .. } | ExprKind::Lit(_) => true,
             ExprKind::Id(name) => self.lookup(env, name).is_some_and(|bind| !matches!(bind.kind, Kind::Src | Kind::Acc)),
@@ -1896,29 +1953,36 @@ impl<'p> Gen<'p> {
                     Child::Jsx(Jsx::Frag(self.kids(children, env)?, line))
                 }
             }
-            MarkupKind::El { tag, attrs, children } if tag.contains('.') => {
-                let (root, path) = tag.split_once('.').unwrap();
-                let value = path.split('.').fold(self.reference(root, env, &re)?, |value, field| E::Member(Box::new(value), field.into(), true));
-                let mut xs = vec![("$component".into(), AttrValue::Expr(value))];
-                for a in attrs {
-                    xs.push(self.attr(&a.name, &a.e, env)?);
-                }
-                if children.is_empty() {
-                    xs.push(("children".into(), AttrValue::Expr(E::Arr(vec![]))));
-                }
-                el(JsxName::Member("__rt".into(), "ComponentValue".into()), xs, self.kids(children, env)?, children.is_empty())
-            }
-            MarkupKind::El { tag, attrs, children } if tag.as_bytes()[0].is_ascii_uppercase() => {
-                let Some(b) = self.lookup(env, tag).filter(|b| b.kind == Kind::Comp) else { return fail(format!("unknown component {tag}")) };
-                let mut xs = vec![];
-                for a in attrs {
-                    xs.push(self.attr(&a.name, &a.e, env)?);
-                }
-                if children.is_empty() {
-                    xs.push(("children".into(), AttrValue::Expr(E::Arr(vec![]))));
-                    el(JsxName::Ident(b.js), xs, vec![], true)
+            MarkupKind::El { tag, attrs, children } if tag.contains('.') || tag.as_bytes()[0].is_ascii_uppercase() => {
+                let (name, mut xs, foreign) = if let Some((root, path)) = tag.split_once('.') {
+                    let value = path.split('.').fold(self.reference(root, env, &re)?, |value, field| E::Member(Box::new(value), field.into(), true));
+                    (JsxName::Member("__rt".into(), "ComponentValue".into()), vec![("$component".into(), AttrValue::Expr(value))], false)
                 } else {
-                    el(JsxName::Ident(b.js), xs, self.kids(children, env)?, false)
+                    let Some(b) = self.lookup(env, tag).filter(|b| matches!(b.kind, Kind::Comp | Kind::Foreign)) else { return fail(format!("unknown component {tag}")) };
+                    (JsxName::Ident(b.js), vec![], b.kind == Kind::Foreign)
+                };
+                let mut views = vec![];
+                for a in attrs {
+                    let (name, attr) = self.attr(&a.name, &a.e, env)?;
+                    if let (ExprKind::View(_), AttrValue::Expr(value)) = (&a.e.k, &attr) {
+                        let local = format!("__view${}", views.len());
+                        views.push(konst(local.clone(), value.clone()));
+                        xs.push((name, AttrValue::Expr(id(local))));
+                    } else if foreign {
+                        let AttrValue::Expr(value) = attr else { unreachable!() };
+                        let value = if name == "..." { rtc("foreignProps", vec![value]) } else { Self::foreign_argument(&a.e, value) };
+                        xs.push((name, AttrValue::Expr(value)));
+                    } else {
+                        xs.push((name, attr));
+                    }
+                }
+                let application = el(name, xs, self.kids(children, env)?, children.is_empty());
+                if views.is_empty() {
+                    application
+                } else {
+                    let Child::Jsx(jsx) = application else { unreachable!() };
+                    views.push(S::Return(Some(E::Jsx(Box::new(jsx)))));
+                    Child::Expr(call(arrow_block(vec![], views, false), vec![]))
                 }
             }
             MarkupKind::El { tag, attrs, children } => {

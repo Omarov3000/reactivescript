@@ -102,10 +102,16 @@ error NotFound(id: number) => `no user ${id}`   // R-f-1: an error class; `NotFo
 TypeScript expression grammar verbatim, with these removals and additions.
 
 Removed (unwritable, bin U): assignment and update operators (`=`, `+=`,
-`++`, …), `delete`, `new` on reactive values, `this`, `function`
+`++`, …), `delete`, `this`, `function`
 expressions, `async`/generators, `?.` on a probe. Arrow functions are
 allowed and are reactive (lifted) in reactive scope, imperative in
-imperative scope (SC-3).
+imperative scope (SC-3). A constructor expression such as `new C(args)` follows
+SV-7a's host-global scope and is available in an action, effect or event-handler
+body. To construct in an equation, define a plain JS or TypeScript function and
+import it. Strings and template text use cooked escapes, including `\n`,
+`\t`, escaped quotes, and hexadecimal or Unicode escapes. A quoted .rx
+attribute uses the same decoding. Raw markup child text does not interpret
+backslashes. Use a braced string for escapes in a text child.
 
 Added:
 
@@ -119,7 +125,7 @@ Added:
 | `pending? e`, `latest e` | the verdict of the reads inside `e`; the value `e` is moving toward — both take a **unary** operand: `pending? a || b` is `(pending? a) || b`, `latest x * 2` is `(latest x) * 2` | R-9, H-9 |
 | `c ? a : b` | TS's conditional, lazy: only the selected arm is an input | E-11 |
 | `draft(e) { … }` | a copy of `e` written along `d` | ST-3 |
-| `x => e`, `(a, b) => e`, `() => { … }` | arrow functions; a statement body only in imperative scope | SC-3 |
+| `x => e`, `(a: T, b: U): R => e`, `() => { … }` | arrow functions with optional type annotations; a statement body only in imperative scope | SC-3 |
 | `[...xs, y]`, `{ ...o, k: v }`, `{ id }` | spread, shorthand properties (computed keys `{ [k]: v }`: not yet in `ref/`) | — |
 | `a ?? b` | nullish coalescing (absence propagates like `\|\|`) | R-5 |
 | `` `a ${e} b` `` | template literal | — |
@@ -191,6 +197,9 @@ attributes are equations, children are readers, components are applied as
   others pass to the boundary above (R-f-4). `fallback(e: Panic)` takes
   only panics (R-f-10) — the root boundary that leaves every failure to the
   panes.
+
+A boolean in a named `aria-*` attribute is the string `"true"` or `"false"`.
+`null` and `undefined` leave the attribute absent.
 
 ## 5. Imperative scope (02 SC-2, 06 AC)
 
